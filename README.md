@@ -113,23 +113,23 @@ Available on both `omnibuf` and `bytea`:
 
 Measured on PostgreSQL 17.12 (`Darwin arm64`) across **1,000,000 `PeerUpdate` rows** (100,000 matching rows for `city = 'FRA'`, median of 5 warm runs, `--release` build). Full results live in [`testdata/benchmarks.json`](testdata/benchmarks.json).
 
-### Storage Size (1,000,000 Rows)
+### Storage Size (1,000,000 Rows, Full 11-Field `PeerUpdate`)
 
 | Column Representation | Total Relation Size | Avg Payload / Row | vs `jsonb` |
 | --- | --- | --- | --- |
-| `omnibuf` (compact) | **80.6 MiB** (`84,516,864 B`) | **48.0 B** | **61.7% smaller relation** (73.7% smaller payload) |
-| `omnibuf` (with Field #0) | **166.3 MiB** (`174,383,104 B`) | **134.0 B** | **21.1% smaller relation** |
-| `jsonb` | 210.7 MiB (`220,913,664 B`) | 182.6 B | baseline |
+| `omnibuf` (compact) | **372.2 MiB** (`390,242,304 B`) | **348.2 B** | **66.7% smaller relation** (3.0x smaller) |
+| `omnibuf` (with Field #0) | **601.2 MiB** (`630,366,208 B`) | **580.2 B** | **46.2% smaller relation** |
+| `jsonb` | 1,116.4 MiB (`1,170,653,184 B`) | 1,044.0 B | baseline |
 
 ### Query Latency (`SELECT count(*) ... WHERE city = 'FRA'`)
 
 | Query Mode | `omnibuf` (`->> '9.3'`) | `jsonb` (`-> 'location' ->> 'city'`) | Speedup |
 | --- | --- | --- | --- |
-| Sequential scan (1 worker) | **210.16 ms** | 223.58 ms | **1.06x** |
-| Parallel sequential scan | **74.19 ms** | 81.65 ms | **1.10x** |
-| Expression index scan | **12.85 ms** | 16.02 ms | **1.25x** |
+| Sequential scan (1 worker) | **288.32 ms** | 550.79 ms | **1.91x** |
+| Parallel sequential scan | **104.00 ms** | 197.28 ms | **1.90x** |
+| Expression index scan | **22.44 ms** | 37.01 ms | **1.65x** |
 
-Named path lookups on self-describing Field #0 rows (`payload ->> 'location.city'`) scan 1,000,000 rows in `920.45 ms` unindexed and match expression index latency once indexed.
+Named path lookups on self-describing Field #0 rows (`payload ->> 'location.city'`) use a zero-allocation streaming scan directly over Field #0 bytes and finish in `538.03 ms` single-worker, faster than `jsonb`.
 
 ## Building & Testing
 
