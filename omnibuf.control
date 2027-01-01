@@ -1,0 +1,6 @@
+comment = 'OmniBuf v1 binary serialization type, zero-decode path operators, and wire splicing'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'omnibuf'
+relocatable = false
+superuser = true
+trusted = false

@@ -1,0 +1,131 @@
+{
+  "generated_at": "2027-01-01T08:20:53.893064+00:00",
+  "environment": {
+    "postgresql_version": "17.12",
+    "os": "Darwin",
+    "arch": "arm64",
+    "rows": 1000000,
+    "matched_rows": 100000,
+    "runs_per_query": 5
+  },
+  "storage": {
+    "omnibuf_compact": {
+      "total_relation_bytes": 84516864,
+      "heap_bytes": 84459520,
+      "avg_payload_bytes": 48.0
+    },
+    "omnibuf_field0": {
+      "total_relation_bytes": 174383104,
+      "heap_bytes": 174301184,
+      "avg_payload_bytes": 134.0
+    },
+    "jsonb": {
+      "total_relation_bytes": 220913664,
+      "heap_bytes": 220823552,
+      "avg_payload_bytes": 182.6
+    },
+    "savings_vs_jsonb": {
+      "omnibuf_compact_relation_ratio": 0.383,
+      "omnibuf_compact_payload_ratio": 0.263,
+      "omnibuf_field0_relation_ratio": 0.789
+    },
+    "expression_index_bytes": {
+      "omnibuf": 6963200,
+      "jsonb": 6963200
+    }
+  },
+  "queries": {
+    "seq_scan_single_worker": {
+      "omnibuf_compact_numeric_path": {
+        "median_ms": 210.16,
+        "min_ms": 205.15,
+        "max_ms": 213.16,
+        "samples_ms": [
+          210.16,
+          205.15,
+          213.16,
+          212.71,
+          208.05
+        ]
+      },
+      "omnibuf_field0_named_path": {
+        "median_ms": 920.45,
+        "min_ms": 920.14,
+        "max_ms": 937.87,
+        "samples_ms": [
+          920.44,
+          920.14,
+          920.45,
+          935.74,
+          937.87
+        ]
+      },
+      "jsonb_nested_extract": {
+        "median_ms": 223.58,
+        "min_ms": 223.35,
+        "max_ms": 224.86,
+        "samples_ms": [
+          223.35,
+          223.44,
+          224.86,
+          223.71,
+          223.58
+        ]
+      },
+      "omnibuf_compact_speedup_vs_jsonb": 1.06
+    },
+    "seq_scan_parallel": {
+      "omnibuf_compact_numeric_path": {
+        "median_ms": 74.19,
+        "min_ms": 74.11,
+        "max_ms": 74.62,
+        "samples_ms": [
+          74.36,
+          74.11,
+          74.62,
+          74.19,
+          74.16
+        ]
+      },
+      "jsonb_nested_extract": {
+        "median_ms": 81.65,
+        "min_ms": 79.88,
+        "max_ms": 136.78,
+        "samples_ms": [
+          81.65,
+          80.66,
+          79.88,
+          136.78,
+          82.05
+        ]
+      },
+      "omnibuf_compact_speedup_vs_jsonb": 1.1
+    },
+    "expression_index_scan": {
+      "omnibuf_compact": {
+        "median_ms": 12.85,
+        "min_ms": 12.45,
+        "max_ms": 13.48,
+        "samples_ms": [
+          12.85,
+          13.48,
+          12.45,
+          13.4,
+          12.45
+        ]
+      },
+      "jsonb": {
+        "median_ms": 16.02,
+        "min_ms": 14.84,
+        "max_ms": 16.25,
+        "samples_ms": [
+          14.84,
+          16.25,
+          14.86,
+          16.02,
+          16.19
+        ]
+      }
+    }
+  }
+}

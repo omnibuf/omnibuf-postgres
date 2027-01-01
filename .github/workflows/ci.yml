@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  test:
+    name: Test (${{ matrix.pg }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [pg15, pg16, pg17, pg18]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
+      - name: Install PostgreSQL development packages
+        run: |
+          PG_VER="${{ matrix.pg }}"
+          PG_MAJOR="${PG_VER#pg}"
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release pkg-config libclang-dev
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}"
+      - name: Install cargo-pgrx
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-pgrx@0.20.1
+      - name: Initialize pgrx
+        run: |
+          PG_VER="${{ matrix.pg }}"
+          PG_MAJOR="${PG_VER#pg}"
+          cargo pgrx init "--${PG_VER}=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+      - name: Clippy
+        run: cargo clippy --no-default-features --features "${{ matrix.pg }}" -- -D warnings
+      - name: Run pgrx integration tests
+        run: cargo pgrx test "${{ matrix.pg }}"
