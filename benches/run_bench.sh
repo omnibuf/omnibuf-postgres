@@ -209,7 +209,16 @@ q_jb_seq = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'lo
 
 # Parallel sequential scan (validating PARALLEL SAFE execution)
 q_ob_par = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=True)
+q_f0_par = measure_query("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA'", parallel=True)
 q_jb_par = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=True)
+
+# GROUP BY city (single-worker & parallel)
+g_ob_seq = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=False)
+g_f0_seq = measure_query("SELECT (payload ->> 'location.city') AS city, count(*) FROM bench_omnibuf_f0 GROUP BY 1 ORDER BY 1", parallel=False)
+g_jb_seq = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=False)
+
+g_ob_par = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=True)
+g_jb_par = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=True)
 
 # Expression index creation & indexed query comparison
 run_sql("CREATE INDEX idx_bench_omnibuf_city ON bench_omnibuf ((payload ->> '9.3')); ANALYZE bench_omnibuf;")
@@ -260,8 +269,20 @@ results = {
         },
         "seq_scan_parallel": {
             "omnibuf_compact_numeric_path": q_ob_par,
+            "omnibuf_field0_named_path": q_f0_par,
             "jsonb_nested_extract": q_jb_par,
             "omnibuf_compact_speedup_vs_jsonb": round(q_jb_par["median_ms"] / q_ob_par["median_ms"], 2),
+        },
+        "group_by_single_worker": {
+            "omnibuf_compact_numeric_path": g_ob_seq,
+            "omnibuf_field0_named_path": g_f0_seq,
+            "jsonb_nested_extract": g_jb_seq,
+            "omnibuf_compact_speedup_vs_jsonb": round(g_jb_seq["median_ms"] / g_ob_seq["median_ms"], 2),
+        },
+        "group_by_parallel": {
+            "omnibuf_compact_numeric_path": g_ob_par,
+            "jsonb_nested_extract": g_jb_par,
+            "omnibuf_compact_speedup_vs_jsonb": round(g_jb_par["median_ms"] / g_ob_par["median_ms"], 2),
         },
         "expression_index_scan": {
             "omnibuf_compact": q_ob_idx,

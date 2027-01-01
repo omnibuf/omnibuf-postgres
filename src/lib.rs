@@ -9,6 +9,7 @@
 //! - Table-returning `omnibuf_each(payload)` field inspector.
 
 mod each;
+mod fast_pg;
 mod json_codec;
 mod path;
 mod pg_type;
@@ -53,16 +54,6 @@ unsafe impl SqlTranslatable for PgText {
     const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::literal("text"));
     const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
         Ok(ReturnsRef::One(SqlMappingRef::literal("text")));
-}
-
-#[inline]
-fn u64_to_pg_bigint(u: u64) -> i64 {
-    i64::try_from(u).unwrap_or_else(|_| {
-        pgrx::error!(
-            "omnibuf uint64 value {u} exceeds PostgreSQL bigint maximum ({})",
-            i64::MAX
-        )
-    })
 }
 
 // ============================================================================
@@ -128,98 +119,6 @@ pub fn omnibuf_schema_native(payload: OmniBuf<'_>) -> Option<JsonB> {
 #[pg_extern(name = "omnibuf_schema", immutable, strict, parallel_safe)]
 pub fn omnibuf_schema_bytea(payload: Bytea<'_>) -> Option<JsonB> {
     json_codec::extract_schema_meta_json(payload.as_bytes()).map(JsonB)
-}
-
-// ============================================================================
-// Zero-Decode Typed Path Extractors (omnibuf & bytea overloads)
-// ============================================================================
-
-/// Zero-decode lookup for `WireUint`, `WireFixed32`, or `WireFixed64` (`0..=9223372036854775807`).
-#[pg_extern(name = "omnibuf_get_uint", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_uint_native(payload: OmniBuf<'_>, field_path: &str) -> Option<i64> {
-    path::get_uint_ex(payload.as_bytes(), field_path, true).map(u64_to_pg_bigint)
-}
-
-#[pg_extern(name = "omnibuf_get_uint", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_uint_bytea(payload: Bytea<'_>, field_path: &str) -> Option<i64> {
-    path::get_uint(payload.as_bytes(), field_path).map(u64_to_pg_bigint)
-}
-
-/// Zero-decode lookup for `WireSint`, `WireSfixed32`, or `WireSfixed64`.
-#[pg_extern(name = "omnibuf_get_int", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_int_native(payload: OmniBuf<'_>, field_path: &str) -> Option<i64> {
-    path::get_int_ex(payload.as_bytes(), field_path, true)
-}
-
-#[pg_extern(name = "omnibuf_get_int", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_int_bytea(payload: Bytea<'_>, field_path: &str) -> Option<i64> {
-    path::get_int(payload.as_bytes(), field_path)
-}
-
-/// Zero-decode lookup for `WireFloat32` or `WireFloat64`.
-#[pg_extern(name = "omnibuf_get_float", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_float_native(payload: OmniBuf<'_>, field_path: &str) -> Option<f64> {
-    path::get_float_ex(payload.as_bytes(), field_path, true)
-}
-
-#[pg_extern(name = "omnibuf_get_float", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_float_bytea(payload: Bytea<'_>, field_path: &str) -> Option<f64> {
-    path::get_float(payload.as_bytes(), field_path)
-}
-
-/// Zero-decode lookup for UTF-8 `WireString`.
-#[pg_extern(name = "omnibuf_get_text", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_text_native(payload: OmniBuf<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text_ex(payload.as_bytes(), field_path, true).map(|s| PgText::new(&s))
-}
-
-#[pg_extern(name = "omnibuf_get_text", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_text_bytea(payload: Bytea<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text(payload.as_bytes(), field_path).map(|s| PgText::new(&s))
-}
-
-/// Zero-decode lookup for `WireBytes`.
-#[pg_extern(name = "omnibuf_get_bytes", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_bytes_native(payload: OmniBuf<'_>, field_path: &str) -> Option<Vec<u8>> {
-    path::get_bytes_ex(payload.as_bytes(), field_path, true)
-}
-
-#[pg_extern(name = "omnibuf_get_bytes", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_bytes_bytea(payload: Bytea<'_>, field_path: &str) -> Option<Vec<u8>> {
-    path::get_bytes(payload.as_bytes(), field_path)
-}
-
-/// Zero-decode lookup for `WireBoolFalse` / `WireBoolTrue`.
-#[pg_extern(name = "omnibuf_get_bool", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_bool_native(payload: OmniBuf<'_>, field_path: &str) -> Option<bool> {
-    path::get_bool_ex(payload.as_bytes(), field_path, true)
-}
-
-#[pg_extern(name = "omnibuf_get_bool", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_bool_bytea(payload: Bytea<'_>, field_path: &str) -> Option<bool> {
-    path::get_bool(payload.as_bytes(), field_path)
-}
-
-/// Returns raw nested `WireSubMsg` bytes without decoding inner fields.
-#[pg_extern(name = "omnibuf_get_submsg", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_submsg_native(payload: OmniBuf<'_>, field_path: &str) -> Option<OmniBufBuf> {
-    path::get_submsg_ex(payload.as_bytes(), field_path, true).map(OmniBufBuf)
-}
-
-#[pg_extern(name = "omnibuf_get_submsg", immutable, strict, parallel_safe)]
-pub fn omnibuf_get_submsg_bytea(payload: Bytea<'_>, field_path: &str) -> Option<Vec<u8>> {
-    path::get_submsg(payload.as_bytes(), field_path)
-}
-
-/// Returns the canonical wire type name (`uint`, `sint`, `bool`, `string`, `submsg`, `array`, `map`, etc.) or `NULL`.
-#[pg_extern(name = "omnibuf_wire_type", immutable, strict, parallel_safe)]
-pub fn omnibuf_wire_type_native(payload: OmniBuf<'_>, field_path: &str) -> Option<&'static str> {
-    path::get_wire_type_ex(payload.as_bytes(), field_path, true)
-}
-
-#[pg_extern(name = "omnibuf_wire_type", immutable, strict, parallel_safe)]
-pub fn omnibuf_wire_type_bytea(payload: Bytea<'_>, field_path: &str) -> Option<&'static str> {
-    path::get_wire_type(payload.as_bytes(), field_path)
 }
 
 // ============================================================================
@@ -344,28 +243,8 @@ pub fn omnibuf_each_bytea(
 }
 
 // ============================================================================
-// Operator Backing Functions (->, ->>, #>>)
+// Operator Backing Functions (#>>; -> and ->> live in `fast_pg.rs`)
 // ============================================================================
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn omnibuf_op_arrow_int(payload: OmniBuf<'_>, field_num: i32) -> Option<OmniBufBuf> {
-    path::get_submsg_by_num(payload.as_bytes(), field_num).map(OmniBufBuf)
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn omnibuf_op_arrow_text(payload: OmniBuf<'_>, field_path: &str) -> Option<OmniBufBuf> {
-    path::get_submsg_with_schema(payload.as_bytes(), field_path).map(OmniBufBuf)
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn omnibuf_op_arrow2_int(payload: OmniBuf<'_>, field_num: i32) -> Option<PgText> {
-    path::get_text_any_by_num_ex(payload.as_bytes(), field_num, true).map(|s| PgText::new(&s))
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn omnibuf_op_arrow2_text(payload: OmniBuf<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text_any_ex(payload.as_bytes(), field_path, true).map(|s| PgText::new(&s))
-}
 
 #[pg_extern(immutable, strict, parallel_safe)]
 pub fn omnibuf_op_hash_arrow2(payload: OmniBuf<'_>, segments: Array<'_, &str>) -> Option<PgText> {
@@ -375,26 +254,6 @@ pub fn omnibuf_op_hash_arrow2(payload: OmniBuf<'_>, segments: Array<'_, &str>) -
     }
     let resolved = path::resolve_array_path(payload.as_bytes(), segs)?;
     path::extract_resolved_as_text_ex(resolved, true).map(|s| PgText::new(&s))
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn bytea_op_arrow_int(payload: Bytea<'_>, field_num: i32) -> Option<Vec<u8>> {
-    path::get_submsg_by_num(payload.as_bytes(), field_num)
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn bytea_op_arrow_text(payload: Bytea<'_>, field_path: &str) -> Option<Vec<u8>> {
-    path::get_submsg_with_schema(payload.as_bytes(), field_path)
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn bytea_op_arrow2_int(payload: Bytea<'_>, field_num: i32) -> Option<PgText> {
-    path::get_text_any_by_num(payload.as_bytes(), field_num).map(|s| PgText::new(&s))
-}
-
-#[pg_extern(immutable, strict, parallel_safe)]
-pub fn bytea_op_arrow2_text(payload: Bytea<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text_any(payload.as_bytes(), field_path).map(|s| PgText::new(&s))
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
@@ -571,6 +430,7 @@ extension_sql!(
     name = "omnibuf_casts_and_operators",
     requires = [
         "omnibuf_type",
+        "omnibuf_fast_extractors",
         omnibuf_to_bytea,
         bytea_to_omnibuf,
         omnibuf_to_json_native,
@@ -583,15 +443,7 @@ extension_sql!(
         omnibuf_ge,
         omnibuf_cmp,
         omnibuf_hash,
-        omnibuf_op_arrow_int,
-        omnibuf_op_arrow_text,
-        omnibuf_op_arrow2_int,
-        omnibuf_op_arrow2_text,
         omnibuf_op_hash_arrow2,
-        bytea_op_arrow_int,
-        bytea_op_arrow_text,
-        bytea_op_arrow2_int,
-        bytea_op_arrow2_text,
         bytea_op_hash_arrow2
     ]
 );
@@ -1424,6 +1276,235 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(sent, p1);
+    }
+
+    #[pg_test]
+    fn test_fn_extra_cache_dynamic_paths_and_heterogeneous_field0() {
+        Spi::run(
+            "CREATE TEMP TABLE cache_mix (id int PRIMARY KEY, payload omnibuf NOT NULL, dyn_path text NOT NULL)",
+        )
+        .unwrap();
+
+        // Build 6 distinct schemas (> F0_SLOTS = 4) including a >1024-byte Field #0 block
+        // to exercise multi-slot eviction, dynamic `fn_mcxt` overflow allocation, and NULL fallback.
+        let build_schema_row = |city_fnum: u32, city: &str, extra_fields: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut loc_meta = SchemaMeta {
+                type_name: "Location".into(),
+                ..Default::default()
+            };
+            loc_meta.fields.insert(city_fnum, "city".into());
+
+            let mut root_meta = SchemaMeta {
+                type_name: "Event".into(),
+                ..Default::default()
+            };
+            root_meta.fields.insert(1, "asn".into());
+            root_meta.fields.insert(9, "location".into());
+            for i in 0..extra_fields {
+                root_meta
+                    .fields
+                    .insert(100 + i as u32, format!("extra_schema_field_name_{i:03}"));
+            }
+            root_meta.children.insert(9, loc_meta);
+            root_meta.append_field0(&mut out).unwrap();
+
+            let mut enc = Encoder::from_vec(out);
+            enc.write_uint(1, 64500 + u64::from(city_fnum));
+            enc.begin_sub_msg(9);
+            enc.write_string(city_fnum, city);
+            enc.end_sub_msg();
+            enc.into_vec()
+        };
+
+        let rows: Vec<(i32, Vec<u8>, &str)> = vec![
+            (1, build_schema_row(3, "FRA", 0), "location.city"),
+            (2, build_schema_row(5, "IAD", 0), "asn"),
+            (3, build_schema_row(1, "SJC", 0), "9.1"),
+            (4, build_schema_row(7, "NRT", 0), "location.city"),
+            (5, build_schema_row(2, "SIN", 0), "1"),
+            // >1024-byte Field #0 (40 extra 28-byte field names)
+            (6, build_schema_row(4, "BIG", 40), "location.city"),
+            // Compact packet with no Field #0 at all
+            (
+                7,
+                build_peer_update(64599, "r-compact", -50, true, "COMP", 1.0, false),
+                "9.3",
+            ),
+            // Repeat earlier schemas to verify ring-buffer re-population & cache hits
+            (8, build_schema_row(3, "FRA2", 0), "location.city"),
+            (9, build_schema_row(4, "BIG2", 40), "location.city"),
+        ];
+
+        for (id, pkt, dpath) in &rows {
+            Spi::run_with_args(
+                "INSERT INTO cache_mix VALUES ($1, $2::bytea::omnibuf, $3)",
+                &[(*id).into(), pkt.as_slice().into(), (*dpath).into()],
+            )
+            .unwrap();
+        }
+
+        // 1) Constant Field #0 named path across heterogeneous schemas (>4 slots + >1KB Field #0 + compact NULL)
+        let cities: Vec<(i32, Option<String>)> = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT id, payload ->> 'location.city' FROM cache_mix ORDER BY id",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|r| {
+                    (
+                        r.get::<i32>(1).unwrap().unwrap(),
+                        r.get::<String>(2).unwrap(),
+                    )
+                })
+                .collect()
+        });
+        assert_eq!(
+            cities,
+            vec![
+                (1, Some("FRA".into())),
+                (2, Some("IAD".into())),
+                (3, Some("SJC".into())),
+                (4, Some("NRT".into())),
+                (5, Some("SIN".into())),
+                (6, Some("BIG".into())),
+                (7, None),
+                (8, Some("FRA2".into())),
+                (9, Some("BIG2".into())),
+            ]
+        );
+
+        // 2) Dynamic per-row path column (non-Const arg #1) must never serve stale cached path
+        let dyn_vals: Vec<(i32, Option<String>)> = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT id, payload ->> dyn_path FROM cache_mix ORDER BY id",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|r| {
+                    (
+                        r.get::<i32>(1).unwrap().unwrap(),
+                        r.get::<String>(2).unwrap(),
+                    )
+                })
+                .collect()
+        });
+        assert_eq!(
+            dyn_vals,
+            vec![
+                (1, Some("FRA".into())),
+                (2, Some("64505".into())),
+                (3, Some("SJC".into())),
+                (4, Some("NRT".into())),
+                (5, Some("64502".into())),
+                (6, Some("BIG".into())),
+                (7, Some("COMP".into())),
+                (8, Some("FRA2".into())),
+                (9, Some("BIG2".into())),
+            ]
+        );
+    }
+
+    #[pg_test]
+    fn test_multi_field0_local_override_and_merged_submsg_bail() {
+        // Case A: Concatenated packet with second Field #0 remapping `city` from field #3 to #4
+        let mut pkt_multi_f0 = build_peer_update(1, "r1", -50, true, "OLD", 1.0, true);
+        let mut loc_override = SchemaMeta::default();
+        loc_override.fields.insert(3, String::new()); // clear #3
+        loc_override.fields.insert(4, "city".into());
+        let mut root_override = SchemaMeta::default();
+        root_override.children.insert(9, loc_override);
+        root_override.append_field0(&mut pkt_multi_f0).unwrap();
+        let mut enc = Encoder::from_vec(pkt_multi_f0);
+        enc.begin_sub_msg(9);
+        enc.write_string(4, "NEW_OVERRIDE");
+        enc.end_sub_msg();
+        let pkt_multi_f0 = enc.into_vec();
+
+        // Case B: Nested submessage contains its own local Field #0 overriding root `children[9]`
+        let mut pkt_local_f0 = Vec::new();
+        let mut root_meta = SchemaMeta::default();
+        root_meta.fields.insert(9, "location".into());
+        let mut root_loc = SchemaMeta::default();
+        root_loc.fields.insert(3, "city".into());
+        root_meta.children.insert(9, root_loc);
+        root_meta.append_field0(&mut pkt_local_f0).unwrap();
+
+        let mut local_sub = Vec::new();
+        let mut local_meta = SchemaMeta::default();
+        local_meta.fields.insert(3, String::new());
+        local_meta.fields.insert(7, "city".into());
+        local_meta.append_field0(&mut local_sub).unwrap();
+        let mut sub_enc = Encoder::from_vec(local_sub);
+        sub_enc.write_string(3, "WRONG");
+        sub_enc.write_string(7, "LOCAL_WIN");
+        let local_sub = sub_enc.into_vec();
+
+        omnibuf_core::wire::append_tag(&mut pkt_local_f0, 9, omnibuf_core::wire::WIRE_SUB_MSG);
+        omnibuf_core::wire::append_varint(&mut pkt_local_f0, local_sub.len() as u64);
+        pkt_local_f0.extend_from_slice(&local_sub);
+
+        // Prime cache with a normal row first, then evaluate edge-case rows in the same query!
+        let normal = build_peer_update(1, "r1", -50, true, "FRA", 1.0, true);
+        Spi::run("CREATE TEMP TABLE edge_f0 (id int PRIMARY KEY, payload omnibuf NOT NULL)")
+            .unwrap();
+        for (id, pkt) in [(1, &normal), (2, &pkt_multi_f0), (3, &pkt_local_f0)] {
+            Spi::run_with_args(
+                "INSERT INTO edge_f0 VALUES ($1, $2::bytea::omnibuf)",
+                &[id.into(), pkt.as_slice().into()],
+            )
+            .unwrap();
+        }
+
+        let got: Vec<(i32, Option<String>)> = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT id, payload ->> 'location.city' FROM edge_f0 ORDER BY id",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|r| {
+                    (
+                        r.get::<i32>(1).unwrap().unwrap(),
+                        r.get::<String>(2).unwrap(),
+                    )
+                })
+                .collect()
+        });
+        assert_eq!(
+            got,
+            vec![
+                (1, Some("FRA".into())),
+                (2, Some("NEW_OVERRIDE".into())),
+                (3, Some("LOCAL_WIN".into())),
+            ]
+        );
+    }
+
+    #[pg_test]
+    fn test_bytea_fast_path_rejects_corrupt_wire_cleanly() {
+        // Invalid UTF-8 in WireString field #1
+        let bad_utf8: &[u8] = &[0x35, 0x05, 0xFF, 0xFE];
+        // Invalid Field #0 wire type
+        let bad_f0: &[u8] = &[0x01, 0x01];
+        // Truncated varint tag
+        let bad_trunc: &[u8] = &[0x00, 0x01, 0x02];
+
+        for bad in [bad_utf8, bad_f0, bad_trunc] {
+            let txt: Option<String> =
+                Spi::get_one_with_args("SELECT ($1::bytea) ->> '1'", &[bad.into()]).unwrap();
+            assert!(txt.is_none(), "expected NULL for corrupt bytea {bad:02x?}");
+
+            let get_t: Option<String> =
+                Spi::get_one_with_args("SELECT omnibuf_get_text($1::bytea, '1')", &[bad.into()])
+                    .unwrap();
+            assert!(get_t.is_none(), "expected NULL from omnibuf_get_text");
+        }
     }
 }
 

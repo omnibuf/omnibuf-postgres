@@ -19,6 +19,45 @@ use pgrx::varlena::{rust_byte_slice_to_bytea, varlena_to_byte_slice};
 
 use crate::json_codec::encode_json_str_to_omnibuf;
 
+/// Fast inline detoast check that avoids FFI/`sigsetjmp` overhead for inline uncompressed
+/// 1-byte short and 4-byte varlenas, falling back to `pg_detoast_datum_packed` only for
+/// compressed or externally TOASTed datums.
+///
+/// # Safety
+/// `raw` must be a valid non-null pointer to a PostgreSQL varlena datum.
+#[inline(always)]
+pub(crate) unsafe fn detoast_packed_fast(raw: *mut pg_sys::varlena) -> *mut pg_sys::varlena {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: Any valid PostgreSQL varlena has at least 1 header byte.
+        let b0 = unsafe { *raw.cast::<u8>() };
+        // On little-endian PostgreSQL:
+        // - 1B external TOAST pointer: `b0 == 0x01`
+        // - 4B compressed: `(b0 & 0x03) == 0x02`
+        // Both 1B short inline (`(b0 & 0x01) == 1 && b0 != 0x01`) and 4B uncompressed
+        // (`(b0 & 0x03) == 0x00`) are already unpacked in place.
+        if b0 == 0x01 || (b0 & 0x03) == 0x02 {
+            unsafe { detoast_packed_cold(raw) }
+        } else {
+            raw
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        if unsafe { pg_sys::VARATT_IS_COMPRESSED!(raw) || pg_sys::VARATT_IS_EXTERNAL!(raw) } {
+            unsafe { detoast_packed_cold(raw) }
+        } else {
+            raw
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn detoast_packed_cold(raw: *mut pg_sys::varlena) -> *mut pg_sys::varlena {
+    unsafe { pg_sys::pg_detoast_datum_packed(raw) }
+}
+
 /// Zero-copy borrowed reference to a detoasted `omnibuf` PostgreSQL varlena datum.
 ///
 /// Mirrors `pgrx::datum::Bytea<'fcx>`: inline values are borrowed directly with zero
@@ -85,7 +124,7 @@ unsafe impl<'fcx> ArgAbi<'fcx> for OmniBuf<'fcx> {
             let datum: pg_sys::Datum = arg
                 .unbox_arg_using_from_datum::<pg_sys::Datum>()
                 .expect("omnibuf argument must not be null");
-            let varlena = pg_sys::pg_detoast_datum_packed(datum.cast_mut_ptr());
+            let varlena = detoast_packed_fast(datum.cast_mut_ptr());
             let ptr = NonNull::new(varlena).expect("pg_detoast_datum_packed returned null");
             OmniBuf {
                 ptr,
@@ -134,7 +173,7 @@ impl FromDatum for OmniBufBuf {
         }
         unsafe {
             let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
-            let detoasted = pg_sys::pg_detoast_datum_packed(raw);
+            let detoasted = detoast_packed_fast(raw);
             let slice = varlena_to_byte_slice(detoasted);
             let owned = slice.to_vec();
             if detoasted != raw {
@@ -204,7 +243,7 @@ unsafe impl<'fcx> ArgAbi<'fcx> for ShellOmniBuf {
                 .unbox_arg_using_from_datum::<pg_sys::Datum>()
                 .expect("omnibuf argument must not be null");
             let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
-            let detoasted = pg_sys::pg_detoast_datum_packed(raw);
+            let detoasted = detoast_packed_fast(raw);
             let bytes = varlena_to_byte_slice(detoasted).to_vec();
             if detoasted != raw {
                 pg_sys::pfree(detoasted.cast());

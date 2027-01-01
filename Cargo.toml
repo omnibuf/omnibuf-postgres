@@ -1,6 +1,6 @@
 [package]
 name = "omnibuf"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -23,7 +23,7 @@ pg_test = []
 
 [dependencies]
 omnibuf-core = { package = "omnibuf", version = "0.1.18", default-features = false }
-pgrx = "=0.20.1"
+pgrx = { version = "=0.20.1", features = ["no_thread_check_in_release"] }
 serde_json = "1.0"
 
 [dev-dependencies]
