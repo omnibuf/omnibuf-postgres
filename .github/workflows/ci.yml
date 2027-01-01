@@ -4,9 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -15,27 +17,34 @@ env:
 jobs:
   fmt:
     name: Format check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
+          install: true
+
+      - name: Install rustfmt
+        run: rustup component add rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
   test:
     name: Test (${{ matrix.pg }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         pg: [pg15, pg16, pg17, pg18]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.101.0
-        with:
-          components: clippy
-      - name: Install PostgreSQL development packages
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install PostgreSQL ${{ matrix.pg }} development packages
         run: |
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
@@ -48,16 +57,23 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}"
-      - name: Install cargo-pgrx
-        uses: taiki-e/install-action@v2
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
         with:
-          tool: cargo-pgrx@0.20.1
+          install: true
+
+      - name: Install clippy
+        run: rustup component add clippy
+
       - name: Initialize pgrx
         run: |
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
           cargo pgrx init "--${PG_VER}=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+
       - name: Clippy
         run: cargo clippy --no-default-features --features "${{ matrix.pg }}" -- -D warnings
+
       - name: Run pgrx integration tests
         run: cargo pgrx test "${{ matrix.pg }}"
