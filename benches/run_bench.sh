@@ -46,54 +46,85 @@ echo "Running ${ROWS}-row benchmark on PostgreSQL ${PG_VERSION_STR} (port ${PORT
 "${PSQL}" -h localhost -p "${PORT}" -d "${DB}" -v ON_ERROR_STOP=1 <<SQL
 CREATE EXTENSION omnibuf;
 
--- Build 10 distinct PeerUpdate templates (one per city) in three representations:
--- 1) omnibuf (compact schema-compiled wire bytes: field 1=asn, 2=router_id, 3=active, 5=rssi_dbm, 9=location{1=lat,2=lon,3=city})
+-- Build 10 distinct full 11-field PeerUpdate templates (one per city) in three representations:
+-- 1) omnibuf (compact schema-compiled wire bytes matching PeerUpdate fields 1..11)
 -- 2) omnibuf with Field #0 self-describing schema metadata
 -- 3) native PostgreSQL jsonb
 CREATE UNLOGGED TABLE templates AS
-WITH cities(idx, city, lat, lon) AS (
+WITH cities(idx, city, region, dc, lat, lon) AS (
     VALUES
-        (0, 'FRA', 50.1109::double precision,   8.6821::double precision),
-        (1, 'IAD', 38.9531::double precision, -77.4565::double precision),
-        (2, 'SJC', 37.3639::double precision,-121.9289::double precision),
-        (3, 'NRT', 35.7720::double precision, 140.3929::double precision),
-        (4, 'SIN',  1.3644::double precision, 103.9915::double precision),
-        (5, 'AMS', 52.3105::double precision,   4.7683::double precision),
-        (6, 'LHR', 51.4700::double precision,  -0.4543::double precision),
-        (7, 'SYD',-33.9399::double precision, 151.1753::double precision),
-        (8, 'GRU',-23.4356::double precision, -46.4731::double precision),
-        (9, 'ORD', 41.9742::double precision, -87.9073::double precision)
+        (0, 'FRA', 'eu-central-1', 'FRA-Equinix-FR5',  50.1109::double precision,    8.6821::double precision),
+        (1, 'IAD', 'us-east-1',    'IAD-Equinix-DC11', 38.9531::double precision,  -77.4565::double precision),
+        (2, 'SJC', 'us-west-1',    'SJC-CoreSite-SV5', 37.3639::double precision, -121.9289::double precision),
+        (3, 'NRT', 'ap-northeast-1','NRT-Equinix-TY2', 35.7720::double precision,  140.3929::double precision),
+        (4, 'SIN', 'ap-southeast-1','SIN-Equinix-SG3',  1.3644::double precision,  103.9915::double precision),
+        (5, 'AMS', 'eu-west-1',    'AMS-NIKHEF-AM7',   52.3105::double precision,    4.7683::double precision),
+        (6, 'LHR', 'eu-west-2',    'LHR-Telehouse-THN',51.4700::double precision,   -0.4543::double precision),
+        (7, 'SYD', 'ap-southeast-2','SYD-Equinix-SY4', -33.9399::double precision, 151.1753::double precision),
+        (8, 'GRU', 'sa-east-1',    'GRU-Equinix-SP4',  -23.4356::double precision, -46.4731::double precision),
+        (9, 'ORD', 'us-central-1', 'ORD-Equinix-CH4',  41.9742::double precision,  -87.9073::double precision)
+),
+base AS (
+    SELECT
+        idx,
+        jsonb_build_object(
+            'asn', 64512 + idx,
+            'router_id', 'edge-rtr-' || lower(city) || '01.core.backbone.net',
+            'active', true,
+            'uptime_sec', 1849203 + idx * 1000,
+            'rssi_dbm', -62 - idx,
+            'cpu_load', 0.42875,
+            'tags', jsonb_build_array('tier1', 'ebgp', region, 'ixp-' || lower(city)),
+            'prefixes', jsonb_build_array(167772160, 172032000, 3232235520, 2886729728, 134744072, 134743040),
+            'location', jsonb_build_object(
+                'region', region,
+                'datacenter', dc,
+                'city', city,
+                'rack', 42,
+                'latitude', lat,
+                'longitude', lon
+            ),
+            'neighbors', jsonb_build_array(
+                jsonb_build_object('peer_asn', 3356, 'router', 'ae0.' || lower(city) || '1.level3.net', 'latency_us', 850, 'established', true),
+                jsonb_build_object('peer_asn', 1299, 'router', 'ffm-b5-link.telia.net', 'latency_us', 920, 'established', true),
+                jsonb_build_object('peer_asn', 174,  'router', 'be2040.ccr41.atlas.cogentco.com', 'latency_us', 1120, 'established', true),
+                jsonb_build_object('peer_asn', 2914, 'router', 'ae-12.r24.de.bb.gin.ntt.net', 'latency_us', 980, 'established', false)
+            ),
+            'sequence', 9876543210 + idx
+        ) AS jb,
+        jsonb_build_object(
+            'field_1', 64512 + idx,
+            'field_2', 'edge-rtr-' || lower(city) || '01.core.backbone.net',
+            'field_3', true,
+            'field_4', 1849203 + idx * 1000,
+            'field_5', -62 - idx,
+            'field_6', 0.42875,
+            'field_7', jsonb_build_array('tier1', 'ebgp', region, 'ixp-' || lower(city)),
+            'field_8', jsonb_build_array(167772160, 172032000, 3232235520, 2886729728, 134744072, 134743040),
+            'field_9', jsonb_build_object(
+                'field_1', region,
+                'field_2', dc,
+                'field_3', city,
+                'field_4', 42,
+                'field_5', lat,
+                'field_6', lon
+            ),
+            'field_10', jsonb_build_array(
+                jsonb_build_object('field_1', 3356, 'field_2', 'ae0.' || lower(city) || '1.level3.net', 'field_3', 850, 'field_4', true),
+                jsonb_build_object('field_1', 1299, 'field_2', 'ffm-b5-link.telia.net', 'field_3', 920, 'field_4', true),
+                jsonb_build_object('field_1', 174,  'field_2', 'be2040.ccr41.atlas.cogentco.com', 'field_3', 1120, 'field_4', true),
+                jsonb_build_object('field_1', 2914, 'field_2', 'ae-12.r24.de.bb.gin.ntt.net', 'field_3', 980, 'field_4', false)
+            ),
+            'field_11', 9876543210 + idx
+        ) AS jb_num
+    FROM cities
 )
 SELECT
     idx,
-    jsonb_build_object(
-        'asn', 64512 + idx,
-        'router_id', 'edge-' || lower(city) || '-01',
-        'active', (idx % 2 = 0),
-        'rssi_dbm', -50 - idx,
-        'location', jsonb_build_object('lat', lat, 'lon', lon, 'city', city)
-    ) AS jb,
-    omnibuf_from_json(
-        jsonb_build_object(
-            'field_1', 64512 + idx,
-            'field_2', 'edge-' || lower(city) || '-01',
-            'field_3', (idx % 2 = 0),
-            'field_5', -50 - idx,
-            'field_9', jsonb_build_object('field_1', lat, 'field_2', lon, 'field_3', city)
-        ),
-        false
-    ) AS ob_compact,
-    omnibuf_from_json(
-        jsonb_build_object(
-            'asn', 64512 + idx,
-            'router_id', 'edge-' || lower(city) || '-01',
-            'active', (idx % 2 = 0),
-            'rssi_dbm', -50 - idx,
-            'location', jsonb_build_object('lat', lat, 'lon', lon, 'city', city)
-        ),
-        true
-    ) AS ob_field0
-FROM cities;
+    jb,
+    omnibuf_from_json(jb_num, false) AS ob_compact,
+    omnibuf_from_json(jb, true) AS ob_field0
+FROM base;
 
 CREATE TABLE bench_omnibuf (id int NOT NULL, payload omnibuf NOT NULL);
 CREATE TABLE bench_omnibuf_f0 (id int NOT NULL, payload omnibuf NOT NULL);

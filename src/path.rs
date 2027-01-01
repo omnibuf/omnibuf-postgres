@@ -42,14 +42,67 @@ pub fn wire_type_name(wt: u8) -> Option<&'static str> {
 
 #[inline]
 fn parse_numeric_segment(seg: &str) -> Option<u32> {
-    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = seg.as_bytes();
+    if bytes.is_empty() || bytes.len() > 9 {
         return None;
     }
-    let n: u64 = seg.parse().ok()?;
+    let mut n: u64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u64::from(b - b'0');
+    }
     if n == 0 || n > MAX_FIELD_NUMBER || (19_000..=19_999).contains(&n) {
         return None;
     }
     Some(n as u32)
+}
+
+/// Fast single-pass parser for purely numeric dot-separated paths (e.g. `"9.3"`).
+/// Returns `Some(count)` with parsed field numbers written into `out[..count]`,
+/// or `None` if any segment is non-numeric, invalid, or exceeds `out.len()`.
+#[inline]
+fn parse_numeric_dot_path<const N: usize>(path: &str, out: &mut [u32; N]) -> Option<usize> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut n: u64 = 0;
+    let mut digits = 0usize;
+
+    for &b in bytes {
+        if b == b'.' {
+            if digits == 0 || n == 0 || n > MAX_FIELD_NUMBER || (19_000..=19_999).contains(&n) {
+                return None;
+            }
+            if count >= N {
+                return None;
+            }
+            out[count] = n as u32;
+            count += 1;
+            n = 0;
+            digits = 0;
+        } else if b.is_ascii_digit() {
+            digits += 1;
+            if digits > 9 {
+                return None;
+            }
+            n = n * 10 + u64::from(b - b'0');
+        } else {
+            return None;
+        }
+    }
+
+    if digits == 0 || n == 0 || n > MAX_FIELD_NUMBER || (19_000..=19_999).contains(&n) {
+        return None;
+    }
+    if count >= N {
+        return None;
+    }
+    out[count] = n as u32;
+    Some(count + 1)
 }
 
 #[inline]
@@ -63,8 +116,12 @@ fn parse_field_prefix_segment(seg: &str) -> Option<u32> {
 
 /// Scans `packet` using O(1) header hopping for the last occurrence of `target_field` (supporting
 /// all 29-bit field numbers). Returns `(payload_slice_from_value_start, wire_type)`.
+///
+/// When `trusted` is `true` (native `omnibuf` columns already validated by `omnibuf_in`),
+/// Field #0 blocks are skipped in O(1) via their length prefix instead of re-validating
+/// the entire `SchemaMeta` map on every row.
 #[inline]
-pub fn locate_field_u32(packet: &[u8], target_field: u32) -> Option<(&[u8], u8)> {
+pub fn locate_field_u32_ex(packet: &[u8], target_field: u32, trusted: bool) -> Option<(&[u8], u8)> {
     let mut pos = 0;
     let n = packet.len();
     let mut found: Option<(&[u8], u8)> = None;
@@ -76,7 +133,11 @@ pub fn locate_field_u32(packet: &[u8], target_field: u32) -> Option<(&[u8], u8)>
             if wt != WIRE_SUB_MSG {
                 return None;
             }
-            pos = validate_field0(packet, pos, 0).ok()?;
+            pos = if trusted {
+                skip_value_opt(packet, pos, WIRE_SUB_MSG)?
+            } else {
+                validate_field0(packet, pos, 0).ok()?
+            };
             continue;
         }
         if fnum == target_field {
@@ -90,7 +151,11 @@ pub fn locate_field_u32(packet: &[u8], target_field: u32) -> Option<(&[u8], u8)>
 /// Reads a `WireSubMsg` field for any 29-bit `target_field`, borrowing zero-copy when present
 /// once or concatenating merged segments when repeated.
 #[inline]
-pub fn read_sub_msg_u32(packet: &[u8], target_field: u32) -> Option<Cow<'_, [u8]>> {
+pub fn read_sub_msg_u32_ex(
+    packet: &[u8],
+    target_field: u32,
+    trusted: bool,
+) -> Option<Cow<'_, [u8]>> {
     let mut pos = 0;
     let n = packet.len();
     let mut first: Option<&[u8]> = None;
@@ -103,7 +168,11 @@ pub fn read_sub_msg_u32(packet: &[u8], target_field: u32) -> Option<Cow<'_, [u8]
             if wt != WIRE_SUB_MSG {
                 return None;
             }
-            pos = validate_field0(packet, pos, 0).ok()?;
+            pos = if trusted {
+                skip_value_opt(packet, pos, WIRE_SUB_MSG)?
+            } else {
+                validate_field0(packet, pos, 0).ok()?
+            };
             continue;
         }
         if fnum == target_field && wt == WIRE_SUB_MSG {
@@ -131,6 +200,182 @@ pub fn read_sub_msg_u32(packet: &[u8], target_field: u32) -> Option<Cow<'_, [u8]
     }
 }
 
+#[inline]
+pub fn read_sub_msg_u32(packet: &[u8], target_field: u32) -> Option<Cow<'_, [u8]>> {
+    read_sub_msg_u32_ex(packet, target_field, false)
+}
+
+/// Zero-allocation streaming scan of a single Field #0 `SchemaMeta` sub-message body.
+/// Looks up `target_name` in field #2 (`WireMap<WireUint, WireString>`) returning its field number
+/// (respecting last-write-wins for cleared/overwritten entries), without allocating any maps or strings.
+fn scan_schema_meta_name(meta_body: &[u8], target_name: &[u8]) -> Option<u32> {
+    let mut pos = 0;
+    let n = meta_body.len();
+    let mut matched: Option<u32> = None;
+
+    while pos < n {
+        let (fnum, wt, next_pos) = read_tag_at(meta_body, pos)?;
+        pos = next_pos;
+        if fnum == 2 && wt == WIRE_MAP {
+            let (map_body, map_end) = read_len_slice(meta_body, pos, 0).ok()?;
+            pos = map_end;
+            if map_body.len() < 2 {
+                continue;
+            }
+            let kt = map_body[0];
+            let vt = map_body[1];
+            if kt != WIRE_UINT || vt != WIRE_STRING {
+                continue;
+            }
+            let (count, vn) = decode_varint(&map_body[2..])?;
+            let mut mpos = 2 + vn;
+            for _ in 0..count {
+                let (k, kn) = decode_varint(&map_body[mpos..])?;
+                mpos += kn;
+                let (val_bytes, vend) = read_len_slice(map_body, mpos, 0).ok()?;
+                mpos = vend;
+                if k > 0 && k <= MAX_FIELD_NUMBER {
+                    let k32 = k as u32;
+                    if val_bytes == target_name {
+                        matched = Some(k32);
+                    } else if matched == Some(k32) {
+                        // Later entry in the same map overwrote/cleared this field's name.
+                        matched = None;
+                    }
+                }
+            }
+            continue;
+        }
+        pos = skip_value_opt(meta_body, pos, wt)?;
+    }
+    matched
+}
+
+/// Zero-allocation streaming scan of a Field #0 `SchemaMeta` sub-message body to find
+/// `children[child_fnum]` inside field #3 (`WireMap<WireUint, WireSubMsg>`).
+fn scan_schema_meta_child(meta_body: &[u8], child_fnum: u32) -> Option<&[u8]> {
+    let mut pos = 0;
+    let n = meta_body.len();
+    let mut found: Option<&[u8]> = None;
+
+    while pos < n {
+        let (fnum, wt, next_pos) = read_tag_at(meta_body, pos)?;
+        pos = next_pos;
+        if fnum == 3 && wt == WIRE_MAP {
+            let (map_body, map_end) = read_len_slice(meta_body, pos, 0).ok()?;
+            pos = map_end;
+            if map_body.len() < 2 {
+                continue;
+            }
+            let kt = map_body[0];
+            let vt = map_body[1];
+            if kt != WIRE_UINT || vt != WIRE_SUB_MSG {
+                continue;
+            }
+            let (count, vn) = decode_varint(&map_body[2..])?;
+            let mut mpos = 2 + vn;
+            for _ in 0..count {
+                let (k, kn) = decode_varint(&map_body[mpos..])?;
+                mpos += kn;
+                let (val_bytes, vend) = read_len_slice(map_body, mpos, 0).ok()?;
+                mpos = vend;
+                if k == u64::from(child_fnum) {
+                    found = Some(val_bytes);
+                }
+            }
+            continue;
+        }
+        pos = skip_value_opt(meta_body, pos, wt)?;
+    }
+    found
+}
+
+/// Returns the first (or only) Field #0 body slice in `packet`, plus whether multiple Field #0
+/// blocks exist (which falls back to full `SchemaMeta` merging).
+#[inline]
+fn find_single_field0_body(packet: &[u8]) -> (Option<&[u8]>, bool) {
+    let mut pos = 0;
+    let n = packet.len();
+    let mut first: Option<&[u8]> = None;
+
+    while pos < n {
+        let Some((fnum, wt, next_pos)) = read_tag_at(packet, pos) else {
+            return (None, true);
+        };
+        pos = next_pos;
+        if fnum == 0 {
+            if wt != WIRE_SUB_MSG {
+                return (None, true);
+            }
+            let Ok((body, end)) = read_len_slice(packet, pos, 0) else {
+                return (None, true);
+            };
+            if first.is_some() {
+                return (first, true);
+            }
+            first = Some(body);
+            pos = end;
+            continue;
+        }
+        let Some(end) = skip_value_opt(packet, pos, wt) else {
+            return (None, true);
+        };
+        pos = end;
+    }
+    (first, false)
+}
+
+/// Zero-allocation fast path for resolving a named/mixed dot-path (`"location.city"`) when each
+/// message level has at most one Field #0 block and sub-messages are not split across tags.
+/// Returns `Ok(Some((container_slice, final_field_num)))`, `Ok(None)` if definitely absent, or
+/// `Err(())` to fall back to the full `SchemaMeta`-merging resolver.
+fn resolve_named_dot_path_fast<'a>(
+    packet: &'a [u8],
+    path: &str,
+    trusted: bool,
+) -> Result<Option<(&'a [u8], u32)>, ()> {
+    let mut cur = packet;
+    let mut inherited_meta: Option<&'a [u8]> = None;
+    let mut iter = path.split('.').peekable();
+
+    while let Some(seg) = iter.next() {
+        let (local_meta, multi_f0) = find_single_field0_body(cur);
+        if multi_f0 {
+            return Err(());
+        }
+        // If both inherited and local Field #0 exist, fall back to full merge semantics.
+        let active_meta = match (inherited_meta, local_meta) {
+            (Some(_), Some(_)) => return Err(()),
+            (None, m) | (m, None) => m,
+        };
+
+        let fnum = if let Some(n) = parse_numeric_segment(seg) {
+            n
+        } else if let Some(n) = active_meta.and_then(|m| scan_schema_meta_name(m, seg.as_bytes())) {
+            n
+        } else if let Some(n) = parse_field_prefix_segment(seg) {
+            n
+        } else {
+            return Ok(None);
+        };
+
+        if iter.peek().is_none() {
+            return Ok(Some((cur, fnum)));
+        }
+
+        let next_child_meta = active_meta.and_then(|m| scan_schema_meta_child(m, fnum));
+        match read_sub_msg_u32_ex(cur, fnum, trusted) {
+            Some(Cow::Borrowed(sub)) => {
+                cur = sub;
+                inherited_meta = next_child_meta;
+            }
+            Some(Cow::Owned(_)) => return Err(()),
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 /// Resolved target field inside a packet (possibly nested inside sub-messages).
 pub struct ResolvedField<'a> {
     /// Sub-message bytes containing the final target field (borrowed zero-copy whenever possible).
@@ -144,27 +389,36 @@ pub struct ResolvedField<'a> {
 
 /// Resolves a dot-separated path (`'9.3'` or `'location.city'`) into `(container_bytes, final_field_num)`.
 ///
-/// Purely numeric paths never touch Field #0 and never allocate unless a repeated sub-message
-/// segment must be merged.
-pub fn resolve_dot_path<'a>(packet: &'a [u8], path: &str) -> Option<ResolvedField<'a>> {
+/// Purely numeric paths parse in a single pass with zero heap allocation and never touch Field #0.
+#[inline]
+pub fn resolve_dot_path_ex<'a>(
+    packet: &'a [u8],
+    path: &str,
+    trusted: bool,
+) -> Option<ResolvedField<'a>> {
     if path.is_empty() {
         return None;
     }
 
-    // Fast path: check if all segments are numeric without allocating a Vec.
-    let mut all_numeric = true;
-    for seg in path.split('.') {
-        if parse_numeric_segment(seg).is_none() {
-            all_numeric = false;
-            break;
-        }
+    let mut stack_nums = [0u32; 16];
+    if let Some(count) = parse_numeric_dot_path(path, &mut stack_nums) {
+        return resolve_numeric_slice(packet, &stack_nums[..count], trusted);
     }
 
-    if all_numeric {
-        return resolve_numeric_segments(packet, path.split('.'));
+    if let Ok(fast) = resolve_named_dot_path_fast(packet, path, trusted) {
+        return fast.map(|(slice, field_num)| ResolvedField {
+            container: Cow::Borrowed(slice),
+            field_num,
+            container_meta: None,
+        });
     }
 
-    resolve_mixed_segments(packet, path.split('.'))
+    resolve_mixed_segments(packet, path.split('.'), trusted)
+}
+
+#[inline]
+pub fn resolve_dot_path<'a>(packet: &'a [u8], path: &str) -> Option<ResolvedField<'a>> {
+    resolve_dot_path_ex(packet, path, false)
 }
 
 /// Resolves an iterator of path segments (used by `#>> text[]`).
@@ -177,36 +431,43 @@ where
     if collected.is_empty() {
         return None;
     }
-    if collected
-        .iter()
-        .all(|s| parse_numeric_segment(s.as_ref()).is_some())
-    {
-        return resolve_numeric_segments(packet, collected.iter().map(AsRef::as_ref));
+    let mut stack_nums = [0u32; 16];
+    if collected.len() <= stack_nums.len() {
+        let mut ok = true;
+        for (idx, s) in collected.iter().enumerate() {
+            if let Some(n) = parse_numeric_segment(s.as_ref()) {
+                stack_nums[idx] = n;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return resolve_numeric_slice(packet, &stack_nums[..collected.len()], false);
+        }
     }
-    resolve_mixed_segments(packet, collected.iter().map(AsRef::as_ref))
+    resolve_mixed_segments(packet, collected.iter().map(AsRef::as_ref), false)
 }
 
 #[inline]
-fn resolve_numeric_segments<'a, 's, I>(packet: &'a [u8], segments: I) -> Option<ResolvedField<'a>>
-where
-    I: IntoIterator<Item = &'s str>,
-{
-    let mut iter = segments.into_iter();
-    let mut current_fnum = parse_numeric_segment(iter.next()?)?;
+fn resolve_numeric_slice<'a>(
+    packet: &'a [u8],
+    nums: &[u32],
+    trusted: bool,
+) -> Option<ResolvedField<'a>> {
+    let (&last, parents) = nums.split_last()?;
     let mut cur: Cow<'a, [u8]> = Cow::Borrowed(packet);
 
-    for next_seg in iter {
-        let next_fnum = parse_numeric_segment(next_seg)?;
+    for &fnum in parents {
         cur = match cur {
-            Cow::Borrowed(slice) => read_sub_msg_u32(slice, current_fnum)?,
-            Cow::Owned(vec) => Cow::Owned(read_sub_msg_u32(&vec, current_fnum)?.into_owned()),
+            Cow::Borrowed(slice) => read_sub_msg_u32_ex(slice, fnum, trusted)?,
+            Cow::Owned(vec) => Cow::Owned(read_sub_msg_u32_ex(&vec, fnum, trusted)?.into_owned()),
         };
-        current_fnum = next_fnum;
     }
 
     Some(ResolvedField {
         container: cur,
-        field_num: current_fnum,
+        field_num: last,
         container_meta: None,
     })
 }
@@ -234,7 +495,11 @@ fn resolve_segment_num(seg: &str, meta: Option<&SchemaMeta>) -> Option<u32> {
     parse_field_prefix_segment(seg)
 }
 
-fn resolve_mixed_segments<'a, 's, I>(packet: &'a [u8], segments: I) -> Option<ResolvedField<'a>>
+fn resolve_mixed_segments<'a, 's, I>(
+    packet: &'a [u8],
+    segments: I,
+    trusted: bool,
+) -> Option<ResolvedField<'a>>
 where
     I: IntoIterator<Item = &'s str>,
 {
@@ -255,12 +520,24 @@ where
             .as_ref()
             .and_then(|m| m.children.get(&fnum).cloned());
         cur = match cur {
-            Cow::Borrowed(slice) => read_sub_msg_u32(slice, fnum)?,
-            Cow::Owned(vec) => Cow::Owned(read_sub_msg_u32(&vec, fnum)?.into_owned()),
+            Cow::Borrowed(slice) => read_sub_msg_u32_ex(slice, fnum, trusted)?,
+            Cow::Owned(vec) => Cow::Owned(read_sub_msg_u32_ex(&vec, fnum, trusted)?.into_owned()),
         };
         cur_meta = effective_meta(&cur, child_inherited);
     }
     None
+}
+
+#[inline]
+fn read_wire_string(val_slice: &[u8], trusted: bool) -> Option<&str> {
+    if trusted {
+        let (bytes, _) = read_len_slice(val_slice, 0, 0).ok()?;
+        // SAFETY: `trusted` is only set for native `omnibuf` values whose wire strings
+        // were UTF-8 validated on input (`omnibuf_in` / `omnibuf_recv` / `bytea_to_omnibuf`).
+        Some(unsafe { core::str::from_utf8_unchecked(bytes) })
+    } else {
+        read_str_slice(val_slice, 0).ok().map(|(s, _)| s)
+    }
 }
 
 // ============================================================================
@@ -268,9 +545,10 @@ where
 // ============================================================================
 
 /// Extracts a `WireUint` / `WireFixed32` / `WireFixed64` field as `u64`.
-pub fn get_uint(packet: &[u8], path: &str) -> Option<u64> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (val_slice, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_uint_ex(packet: &[u8], path: &str, trusted: bool) -> Option<u64> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     match wt {
         WIRE_UINT => decode_varint(val_slice).map(|(v, _)| v),
         WIRE_FIXED32 => {
@@ -285,10 +563,15 @@ pub fn get_uint(packet: &[u8], path: &str) -> Option<u64> {
     }
 }
 
+pub fn get_uint(packet: &[u8], path: &str) -> Option<u64> {
+    get_uint_ex(packet, path, false)
+}
+
 /// Extracts a `WireSint` / `WireSfixed32` / `WireSfixed64` field as `i64`.
-pub fn get_int(packet: &[u8], path: &str) -> Option<i64> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (val_slice, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_int_ex(packet: &[u8], path: &str, trusted: bool) -> Option<i64> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     match wt {
         WIRE_SINT => decode_varint(val_slice).map(|(v, _)| decode_zigzag(v)),
         WIRE_SFIXED32 => {
@@ -303,10 +586,15 @@ pub fn get_int(packet: &[u8], path: &str) -> Option<i64> {
     }
 }
 
+pub fn get_int(packet: &[u8], path: &str) -> Option<i64> {
+    get_int_ex(packet, path, false)
+}
+
 /// Extracts a `WireFloat32` / `WireFloat64` field as `f64`.
-pub fn get_float(packet: &[u8], path: &str) -> Option<f64> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (val_slice, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_float_ex(packet: &[u8], path: &str, trusted: bool) -> Option<f64> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     match wt {
         WIRE_FLOAT32 => {
             let raw: [u8; 4] = val_slice.get(..4)?.try_into().ok()?;
@@ -320,34 +608,44 @@ pub fn get_float(packet: &[u8], path: &str) -> Option<f64> {
     }
 }
 
+pub fn get_float(packet: &[u8], path: &str) -> Option<f64> {
+    get_float_ex(packet, path, false)
+}
+
 /// Extracts a `WireString` field (UTF-8 validated), borrowing directly when possible.
 #[inline]
-pub fn get_text<'a>(packet: &'a [u8], path: &str) -> Option<Cow<'a, str>> {
-    let resolved = resolve_dot_path(packet, path)?;
+pub fn get_text_ex<'a>(packet: &'a [u8], path: &str, trusted: bool) -> Option<Cow<'a, str>> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
     match resolved.container {
         Cow::Borrowed(slice) => {
-            let (val_slice, wt) = locate_field_u32(slice, resolved.field_num)?;
+            let (val_slice, wt) = locate_field_u32_ex(slice, resolved.field_num, trusted)?;
             if wt != WIRE_STRING {
                 return None;
             }
-            let (s, _) = read_str_slice(val_slice, 0).ok()?;
+            let s = read_wire_string(val_slice, trusted)?;
             Some(Cow::Borrowed(s))
         }
         Cow::Owned(vec) => {
-            let (val_slice, wt) = locate_field_u32(&vec, resolved.field_num)?;
+            let (val_slice, wt) = locate_field_u32_ex(&vec, resolved.field_num, trusted)?;
             if wt != WIRE_STRING {
                 return None;
             }
-            let (s, _) = read_str_slice(val_slice, 0).ok()?;
+            let s = read_wire_string(val_slice, trusted)?;
             Some(Cow::Owned(s.to_owned()))
         }
     }
 }
 
+#[inline]
+pub fn get_text<'a>(packet: &'a [u8], path: &str) -> Option<Cow<'a, str>> {
+    get_text_ex(packet, path, false)
+}
+
 /// Extracts a `WireBytes` field.
-pub fn get_bytes(packet: &[u8], path: &str) -> Option<Vec<u8>> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (val_slice, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_bytes_ex(packet: &[u8], path: &str, trusted: bool) -> Option<Vec<u8>> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     if wt != WIRE_BYTES {
         return None;
     }
@@ -355,10 +653,15 @@ pub fn get_bytes(packet: &[u8], path: &str) -> Option<Vec<u8>> {
     Some(b.to_vec())
 }
 
+pub fn get_bytes(packet: &[u8], path: &str) -> Option<Vec<u8>> {
+    get_bytes_ex(packet, path, false)
+}
+
 /// Extracts a `WireBoolFalse` / `WireBoolTrue` field.
-pub fn get_bool(packet: &[u8], path: &str) -> Option<bool> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (_, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_bool_ex(packet: &[u8], path: &str, trusted: bool) -> Option<bool> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (_, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     match wt {
         WIRE_BOOL_FALSE => Some(false),
         WIRE_BOOL_TRUE => Some(true),
@@ -366,11 +669,20 @@ pub fn get_bool(packet: &[u8], path: &str) -> Option<bool> {
     }
 }
 
+pub fn get_bool(packet: &[u8], path: &str) -> Option<bool> {
+    get_bool_ex(packet, path, false)
+}
+
 /// Extracts raw nested `WireSubMsg` bytes without decoding inner fields.
-pub fn get_submsg(packet: &[u8], path: &str) -> Option<Vec<u8>> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let sub = read_sub_msg_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_submsg_ex(packet: &[u8], path: &str, trusted: bool) -> Option<Vec<u8>> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let sub = read_sub_msg_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     Some(sub.into_owned())
+}
+
+pub fn get_submsg(packet: &[u8], path: &str) -> Option<Vec<u8>> {
+    get_submsg_ex(packet, path, false)
 }
 
 /// Extracts a nested `WireSubMsg` for the `-> text` operator, preserving child Field #0
@@ -413,38 +725,51 @@ pub fn get_submsg_by_num(packet: &[u8], field_num: i32) -> Option<Vec<u8>> {
 }
 
 /// Returns the canonical OmniBuf wire type name at `path`, or `None` if absent.
-pub fn get_wire_type(packet: &[u8], path: &str) -> Option<&'static str> {
-    let resolved = resolve_dot_path(packet, path)?;
-    let (_, wt) = locate_field_u32(&resolved.container, resolved.field_num)?;
+#[inline]
+pub fn get_wire_type_ex(packet: &[u8], path: &str, trusted: bool) -> Option<&'static str> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    let (_, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
     wire_type_name(wt)
+}
+
+pub fn get_wire_type(packet: &[u8], path: &str) -> Option<&'static str> {
+    get_wire_type_ex(packet, path, false)
 }
 
 /// Extracts any field at `resolved` as text (used by `->>` and `#>>`).
 ///
 /// String fields borrow zero-copy on the fast path; scalar primitives format directly;
 /// nested sub-messages, arrays, and maps render as canonical JSON.
-pub fn extract_resolved_as_text<'a>(resolved: ResolvedField<'a>) -> Option<Cow<'a, str>> {
+#[inline]
+pub fn extract_resolved_as_text_ex<'a>(
+    resolved: ResolvedField<'a>,
+    trusted: bool,
+) -> Option<Cow<'a, str>> {
     let fnum = resolved.field_num;
     let container_meta = resolved.container_meta;
 
     match resolved.container {
         Cow::Borrowed(slice) => {
-            let (val_slice, wt) = locate_field_u32(slice, fnum)?;
+            let (val_slice, wt) = locate_field_u32_ex(slice, fnum, trusted)?;
             if wt == WIRE_STRING {
-                let (s, _) = read_str_slice(val_slice, 0).ok()?;
+                let s = read_wire_string(val_slice, trusted)?;
                 return Some(Cow::Borrowed(s));
             }
             extract_non_string_as_text(slice, fnum, val_slice, wt, container_meta).map(Cow::Owned)
         }
         Cow::Owned(vec) => {
-            let (val_slice, wt) = locate_field_u32(&vec, fnum)?;
+            let (val_slice, wt) = locate_field_u32_ex(&vec, fnum, trusted)?;
             if wt == WIRE_STRING {
-                let (s, _) = read_str_slice(val_slice, 0).ok()?;
+                let s = read_wire_string(val_slice, trusted)?;
                 return Some(Cow::Owned(s.to_owned()));
             }
             extract_non_string_as_text(&vec, fnum, val_slice, wt, container_meta).map(Cow::Owned)
         }
     }
+}
+
+pub fn extract_resolved_as_text<'a>(resolved: ResolvedField<'a>) -> Option<Cow<'a, str>> {
+    extract_resolved_as_text_ex(resolved, false)
 }
 
 fn format_float(f: f64) -> String {
@@ -549,14 +874,23 @@ fn extract_non_string_as_text(
 
 /// Extracts a field by dot-path as text (`payload ->> '9.3'` or `payload ->> 'location.city'`).
 #[inline]
+pub fn get_text_any_ex<'a>(packet: &'a [u8], path: &str, trusted: bool) -> Option<Cow<'a, str>> {
+    let resolved = resolve_dot_path_ex(packet, path, trusted)?;
+    extract_resolved_as_text_ex(resolved, trusted)
+}
+
+#[inline]
 pub fn get_text_any<'a>(packet: &'a [u8], path: &str) -> Option<Cow<'a, str>> {
-    let resolved = resolve_dot_path(packet, path)?;
-    extract_resolved_as_text(resolved)
+    get_text_any_ex(packet, path, false)
 }
 
 /// Extracts a top-level field by integer ID as text (`payload ->> 1`).
 #[inline]
-pub fn get_text_any_by_num(packet: &[u8], field_num: i32) -> Option<Cow<'_, str>> {
+pub fn get_text_any_by_num_ex(
+    packet: &[u8],
+    field_num: i32,
+    trusted: bool,
+) -> Option<Cow<'_, str>> {
     if field_num <= 0 || u64::from(field_num as u32) > MAX_FIELD_NUMBER {
         return None;
     }
@@ -565,5 +899,10 @@ pub fn get_text_any_by_num(packet: &[u8], field_num: i32) -> Option<Cow<'_, str>
         field_num: field_num as u32,
         container_meta: None,
     };
-    extract_resolved_as_text(resolved)
+    extract_resolved_as_text_ex(resolved, trusted)
+}
+
+#[inline]
+pub fn get_text_any_by_num(packet: &[u8], field_num: i32) -> Option<Cow<'_, str>> {
+    get_text_any_by_num_ex(packet, field_num, false)
 }

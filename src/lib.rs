@@ -137,7 +137,7 @@ pub fn omnibuf_schema_bytea(payload: Bytea<'_>) -> Option<JsonB> {
 /// Zero-decode lookup for `WireUint`, `WireFixed32`, or `WireFixed64` (`0..=9223372036854775807`).
 #[pg_extern(name = "omnibuf_get_uint", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_uint_native(payload: OmniBuf<'_>, field_path: &str) -> Option<i64> {
-    path::get_uint(payload.as_bytes(), field_path).map(u64_to_pg_bigint)
+    path::get_uint_ex(payload.as_bytes(), field_path, true).map(u64_to_pg_bigint)
 }
 
 #[pg_extern(name = "omnibuf_get_uint", immutable, strict, parallel_safe)]
@@ -148,7 +148,7 @@ pub fn omnibuf_get_uint_bytea(payload: Bytea<'_>, field_path: &str) -> Option<i6
 /// Zero-decode lookup for `WireSint`, `WireSfixed32`, or `WireSfixed64`.
 #[pg_extern(name = "omnibuf_get_int", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_int_native(payload: OmniBuf<'_>, field_path: &str) -> Option<i64> {
-    path::get_int(payload.as_bytes(), field_path)
+    path::get_int_ex(payload.as_bytes(), field_path, true)
 }
 
 #[pg_extern(name = "omnibuf_get_int", immutable, strict, parallel_safe)]
@@ -159,7 +159,7 @@ pub fn omnibuf_get_int_bytea(payload: Bytea<'_>, field_path: &str) -> Option<i64
 /// Zero-decode lookup for `WireFloat32` or `WireFloat64`.
 #[pg_extern(name = "omnibuf_get_float", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_float_native(payload: OmniBuf<'_>, field_path: &str) -> Option<f64> {
-    path::get_float(payload.as_bytes(), field_path)
+    path::get_float_ex(payload.as_bytes(), field_path, true)
 }
 
 #[pg_extern(name = "omnibuf_get_float", immutable, strict, parallel_safe)]
@@ -170,7 +170,7 @@ pub fn omnibuf_get_float_bytea(payload: Bytea<'_>, field_path: &str) -> Option<f
 /// Zero-decode lookup for UTF-8 `WireString`.
 #[pg_extern(name = "omnibuf_get_text", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_text_native(payload: OmniBuf<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text(payload.as_bytes(), field_path).map(|s| PgText::new(&s))
+    path::get_text_ex(payload.as_bytes(), field_path, true).map(|s| PgText::new(&s))
 }
 
 #[pg_extern(name = "omnibuf_get_text", immutable, strict, parallel_safe)]
@@ -181,7 +181,7 @@ pub fn omnibuf_get_text_bytea(payload: Bytea<'_>, field_path: &str) -> Option<Pg
 /// Zero-decode lookup for `WireBytes`.
 #[pg_extern(name = "omnibuf_get_bytes", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_bytes_native(payload: OmniBuf<'_>, field_path: &str) -> Option<Vec<u8>> {
-    path::get_bytes(payload.as_bytes(), field_path)
+    path::get_bytes_ex(payload.as_bytes(), field_path, true)
 }
 
 #[pg_extern(name = "omnibuf_get_bytes", immutable, strict, parallel_safe)]
@@ -192,7 +192,7 @@ pub fn omnibuf_get_bytes_bytea(payload: Bytea<'_>, field_path: &str) -> Option<V
 /// Zero-decode lookup for `WireBoolFalse` / `WireBoolTrue`.
 #[pg_extern(name = "omnibuf_get_bool", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_bool_native(payload: OmniBuf<'_>, field_path: &str) -> Option<bool> {
-    path::get_bool(payload.as_bytes(), field_path)
+    path::get_bool_ex(payload.as_bytes(), field_path, true)
 }
 
 #[pg_extern(name = "omnibuf_get_bool", immutable, strict, parallel_safe)]
@@ -203,7 +203,7 @@ pub fn omnibuf_get_bool_bytea(payload: Bytea<'_>, field_path: &str) -> Option<bo
 /// Returns raw nested `WireSubMsg` bytes without decoding inner fields.
 #[pg_extern(name = "omnibuf_get_submsg", immutable, strict, parallel_safe)]
 pub fn omnibuf_get_submsg_native(payload: OmniBuf<'_>, field_path: &str) -> Option<OmniBufBuf> {
-    path::get_submsg(payload.as_bytes(), field_path).map(OmniBufBuf)
+    path::get_submsg_ex(payload.as_bytes(), field_path, true).map(OmniBufBuf)
 }
 
 #[pg_extern(name = "omnibuf_get_submsg", immutable, strict, parallel_safe)]
@@ -214,7 +214,7 @@ pub fn omnibuf_get_submsg_bytea(payload: Bytea<'_>, field_path: &str) -> Option<
 /// Returns the canonical wire type name (`uint`, `sint`, `bool`, `string`, `submsg`, `array`, `map`, etc.) or `NULL`.
 #[pg_extern(name = "omnibuf_wire_type", immutable, strict, parallel_safe)]
 pub fn omnibuf_wire_type_native(payload: OmniBuf<'_>, field_path: &str) -> Option<&'static str> {
-    path::get_wire_type(payload.as_bytes(), field_path)
+    path::get_wire_type_ex(payload.as_bytes(), field_path, true)
 }
 
 #[pg_extern(name = "omnibuf_wire_type", immutable, strict, parallel_safe)]
@@ -359,12 +359,12 @@ pub fn omnibuf_op_arrow_text(payload: OmniBuf<'_>, field_path: &str) -> Option<O
 
 #[pg_extern(immutable, strict, parallel_safe)]
 pub fn omnibuf_op_arrow2_int(payload: OmniBuf<'_>, field_num: i32) -> Option<PgText> {
-    path::get_text_any_by_num(payload.as_bytes(), field_num).map(|s| PgText::new(&s))
+    path::get_text_any_by_num_ex(payload.as_bytes(), field_num, true).map(|s| PgText::new(&s))
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
 pub fn omnibuf_op_arrow2_text(payload: OmniBuf<'_>, field_path: &str) -> Option<PgText> {
-    path::get_text_any(payload.as_bytes(), field_path).map(|s| PgText::new(&s))
+    path::get_text_any_ex(payload.as_bytes(), field_path, true).map(|s| PgText::new(&s))
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
@@ -374,7 +374,7 @@ pub fn omnibuf_op_hash_arrow2(payload: OmniBuf<'_>, segments: Array<'_, &str>) -
         segs.push(seg?);
     }
     let resolved = path::resolve_array_path(payload.as_bytes(), segs)?;
-    path::extract_resolved_as_text(resolved).map(|s| PgText::new(&s))
+    path::extract_resolved_as_text_ex(resolved, true).map(|s| PgText::new(&s))
 }
 
 #[pg_extern(immutable, strict, parallel_safe)]
