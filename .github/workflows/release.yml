@@ -78,7 +78,12 @@ jobs:
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
           TAG="${GITHUB_REF_NAME:-dev}"
-          cargo pgrx package --no-default-features --features "${PG_VER}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
+          else
+            PG_CONFIG="$(brew --prefix postgresql@${PG_MAJOR})/bin/pg_config"
+          fi
+          cargo pgrx package --pg-config "${PG_CONFIG}" --no-default-features --features "${PG_VER}"
           PKG_DIR="target/release/omnibuf-${PG_VER}"
           ARCHIVE="omnibuf-postgres-${TAG}-${PG_VER}-${{ matrix.arch }}.tar.gz"
           tar -czf "${ARCHIVE}" -C "${PKG_DIR}" .
