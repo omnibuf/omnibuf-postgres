@@ -133,6 +133,8 @@ Named path lookups on self-describing Field #0 rows (`payload ->> 'location.city
 
 ## Building & Testing
 
+Prebuilt release tarballs ship for Linux (`linux-amd64` for PostgreSQL 15–18 and `linux-arm64` for PostgreSQL 17). On macOS, build and install from source with `cargo pgrx install` so the extension matches your local Homebrew, Postgres.app, or Nix PostgreSQL installation paths.
+
 Toolchain versions are pinned in [`mise.toml`](mise.toml) (`rust`, `cargo:cargo-pgrx`, `just`).
 
 ```bash

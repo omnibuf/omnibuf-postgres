@@ -35,17 +35,13 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: linux-arm64
             pg: pg17
-          - os: macos-15
-            arch: darwin-arm64
-            pg: pg17
     steps:
       - uses: actions/checkout@v7
       - name: Install tools via mise
         uses: jdx/mise-action@v5
         with:
           install: true
-      - name: Install PostgreSQL (Linux)
-        if: runner.os == 'Linux'
+      - name: Install PostgreSQL
         run: |
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
@@ -58,31 +54,17 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}"
-      - name: Install PostgreSQL (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          PG_VER="${{ matrix.pg }}"
-          PG_MAJOR="${PG_VER#pg}"
-          brew install "postgresql@${PG_MAJOR}"
       - name: Initialize pgrx
         run: |
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            cargo pgrx init "--${PG_VER}=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
-          else
-            cargo pgrx init "--${PG_VER}=$(brew --prefix postgresql@${PG_MAJOR})/bin/pg_config"
-          fi
+          cargo pgrx init "--${PG_VER}=/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
       - name: Package extension
         run: |
           PG_VER="${{ matrix.pg }}"
           PG_MAJOR="${PG_VER#pg}"
           TAG="${GITHUB_REF_NAME:-dev}"
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
-          else
-            PG_CONFIG="$(brew --prefix postgresql@${PG_MAJOR})/bin/pg_config"
-          fi
+          PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config"
           cargo pgrx package --pg-config "${PG_CONFIG}" --no-default-features --features "${PG_VER}"
           PKG_DIR="target/release/omnibuf-${PG_VER}"
           ARCHIVE="omnibuf-postgres-${TAG}-${PG_VER}-${{ matrix.arch }}.tar.gz"
