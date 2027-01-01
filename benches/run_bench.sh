@@ -129,7 +129,14 @@ FROM base;
 
 CREATE TABLE bench_omnibuf (id int NOT NULL, payload omnibuf NOT NULL);
 CREATE TABLE bench_omnibuf_f0 (id int NOT NULL, payload omnibuf NOT NULL);
+CREATE TABLE bench_schemas (id smallint PRIMARY KEY, meta bytea NOT NULL);
+CREATE TABLE bench_omnibuf_split (id int NOT NULL, schema_id smallint NOT NULL, payload omnibuf NOT NULL);
 CREATE TABLE bench_jsonb (id int NOT NULL, payload jsonb NOT NULL);
+
+INSERT INTO bench_schemas
+SELECT 1::smallint, omnibuf_extract_schema(ob_field0)
+FROM templates
+LIMIT 1;
 
 INSERT INTO bench_omnibuf
 SELECT g, t.ob_compact
@@ -141,6 +148,11 @@ SELECT g, t.ob_field0
 FROM generate_series(1, ${ROWS}) AS g
 JOIN templates t ON t.idx = (g % 10);
 
+INSERT INTO bench_omnibuf_split
+SELECT g, 1::smallint, omnibuf_strip_schema(t.ob_field0)
+FROM generate_series(1, ${ROWS}) AS g
+JOIN templates t ON t.idx = (g % 10);
+
 INSERT INTO bench_jsonb
 SELECT g, t.jb
 FROM generate_series(1, ${ROWS}) AS g
@@ -148,6 +160,8 @@ JOIN templates t ON t.idx = (g % 10);
 
 VACUUM ANALYZE bench_omnibuf;
 VACUUM ANALYZE bench_omnibuf_f0;
+VACUUM ANALYZE bench_schemas;
+VACUUM ANALYZE bench_omnibuf_split;
 VACUUM ANALYZE bench_jsonb;
 SQL
 
@@ -322,7 +336,7 @@ if has_pgproto and shutil.which("protoc"):
     pgproto_enabled = True
 
 sizes = {}
-tables = ["bench_omnibuf", "bench_omnibuf_f0", "bench_jsonb"]
+tables = ["bench_omnibuf", "bench_omnibuf_f0", "bench_omnibuf_split", "bench_jsonb"]
 if pgproto_enabled:
     tables.append("bench_pgproto")
 for tbl in tables:
@@ -335,11 +349,20 @@ for tbl in tables:
         "avg_payload_bytes": avg_datum,
     }
 
+schemas_total = int(run_sql("SELECT pg_total_relation_size('bench_schemas');"))
+schemas_heap = int(run_sql("SELECT pg_relation_size('bench_schemas');"))
+schema_meta_bytes = int(run_sql("SELECT octet_length(meta) FROM bench_schemas LIMIT 1;"))
+sizes["bench_omnibuf_split"]["total_relation_bytes"] += schemas_total
+sizes["bench_omnibuf_split"]["heap_bytes"] += schemas_heap
+sizes["bench_omnibuf_split"]["schema_table_bytes"] = schemas_total
+sizes["bench_omnibuf_split"]["schema_meta_bytes"] = schema_meta_bytes
+
 # Verify exact match counts across all query forms
 c_ob = int(run_sql("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA';"))
 c_f0_named = int(run_sql("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA';"))
+c_split = int(run_sql("SELECT count(*) FROM bench_omnibuf_split e JOIN bench_schemas s ON s.id = e.schema_id WHERE omnibuf_get_text(e.payload, 'location.city', s.meta) = 'FRA';"))
 c_jb = int(run_sql("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA';"))
-assert c_ob == c_f0_named == c_jb == rows // 10, f"Mismatch: {c_ob}, {c_f0_named}, {c_jb}"
+assert c_ob == c_f0_named == c_split == c_jb == rows // 10, f"Mismatch: {c_ob}, {c_f0_named}, {c_split}, {c_jb}"
 if pgproto_enabled:
     c_pb = int(run_sql("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA';"))
     assert c_pb == rows // 10, f"pgproto count mismatch: {c_pb}"
@@ -347,22 +370,26 @@ if pgproto_enabled:
 # Sequential scan (single-worker)
 q_ob_seq = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=False)
 q_f0_named_seq = measure_query("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA'", parallel=False)
+q_split_seq = measure_query("SELECT count(*) FROM bench_omnibuf_split e JOIN bench_schemas s ON s.id = e.schema_id WHERE omnibuf_get_text(e.payload, 'location.city', s.meta) = 'FRA'", parallel=False)
 q_jb_seq = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=False)
 q_pb_seq = measure_query("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA'", parallel=False) if pgproto_enabled else None
 
 # Parallel sequential scan
 q_ob_par = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=True)
 q_f0_par = measure_query("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA'", parallel=True)
+q_split_par = measure_query("SELECT count(*) FROM bench_omnibuf_split e JOIN bench_schemas s ON s.id = e.schema_id WHERE omnibuf_get_text(e.payload, 'location.city', s.meta) = 'FRA'", parallel=True)
 q_jb_par = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=True)
 q_pb_par = measure_query("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA'", parallel=True) if pgproto_enabled else None
 
 # GROUP BY city (single-worker & parallel)
 g_ob_seq = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=False)
 g_f0_seq = measure_query("SELECT (payload ->> 'location.city') AS city, count(*) FROM bench_omnibuf_f0 GROUP BY 1 ORDER BY 1", parallel=False)
+g_split_seq = measure_query("SELECT omnibuf_get_text(e.payload, 'location.city', s.meta) AS city, count(*) FROM bench_omnibuf_split e JOIN bench_schemas s ON s.id = e.schema_id GROUP BY 1 ORDER BY 1", parallel=False)
 g_jb_seq = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=False)
 g_pb_seq = measure_query("SELECT (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) AS city, count(*) FROM bench_pgproto GROUP BY 1 ORDER BY 1", parallel=False) if pgproto_enabled else None
 
 g_ob_par = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=True)
+g_split_par = measure_query("SELECT omnibuf_get_text(e.payload, 'location.city', s.meta) AS city, count(*) FROM bench_omnibuf_split e JOIN bench_schemas s ON s.id = e.schema_id GROUP BY 1 ORDER BY 1", parallel=True)
 g_jb_par = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=True)
 g_pb_par = measure_query("SELECT (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) AS city, count(*) FROM bench_pgproto GROUP BY 1 ORDER BY 1", parallel=True) if pgproto_enabled else None
 
@@ -383,6 +410,7 @@ idx_size_pb = int(run_sql("SELECT pg_relation_size('idx_bench_pgproto_city');"))
 storage_out = {
     "omnibuf_compact": sizes["bench_omnibuf"],
     "omnibuf_field0": sizes["bench_omnibuf_f0"],
+    "omnibuf_split": sizes["bench_omnibuf_split"],
     "jsonb": sizes["bench_jsonb"],
     "savings_vs_jsonb": {
         "omnibuf_compact_relation_ratio": round(
@@ -393,6 +421,9 @@ storage_out = {
         ),
         "omnibuf_field0_relation_ratio": round(
             sizes["bench_omnibuf_f0"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
+        ),
+        "omnibuf_split_relation_ratio": round(
+            sizes["bench_omnibuf_split"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
         ),
     },
     "expression_index_bytes": {
@@ -408,23 +439,27 @@ queries_out = {
     "seq_scan_single_worker": {
         "omnibuf_compact_numeric_path": q_ob_seq,
         "omnibuf_field0_named_path": q_f0_named_seq,
+        "omnibuf_split_named_path": q_split_seq,
         "jsonb_nested_extract": q_jb_seq,
         "omnibuf_compact_speedup_vs_jsonb": round(q_jb_seq["median_ms"] / q_ob_seq["median_ms"], 2),
     },
     "seq_scan_parallel": {
         "omnibuf_compact_numeric_path": q_ob_par,
         "omnibuf_field0_named_path": q_f0_par,
+        "omnibuf_split_named_path": q_split_par,
         "jsonb_nested_extract": q_jb_par,
         "omnibuf_compact_speedup_vs_jsonb": round(q_jb_par["median_ms"] / q_ob_par["median_ms"], 2),
     },
     "group_by_single_worker": {
         "omnibuf_compact_numeric_path": g_ob_seq,
         "omnibuf_field0_named_path": g_f0_seq,
+        "omnibuf_split_named_path": g_split_seq,
         "jsonb_nested_extract": g_jb_seq,
         "omnibuf_compact_speedup_vs_jsonb": round(g_jb_seq["median_ms"] / g_ob_seq["median_ms"], 2),
     },
     "group_by_parallel": {
         "omnibuf_compact_numeric_path": g_ob_par,
+        "omnibuf_split_named_path": g_split_par,
         "jsonb_nested_extract": g_jb_par,
         "omnibuf_compact_speedup_vs_jsonb": round(g_jb_par["median_ms"] / g_ob_par["median_ms"], 2),
     },

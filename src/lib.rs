@@ -13,6 +13,7 @@ mod fast_pg;
 mod json_codec;
 mod path;
 mod pg_type;
+mod schema;
 mod splice;
 
 use omnibuf_core::wire::validate_message;
@@ -93,6 +94,37 @@ pub fn omnibuf_to_json_bytea(payload: Bytea<'_>) -> JsonB {
     JsonB(val)
 }
 
+/// Blind-decodes an `omnibuf` value to `jsonb` using an external Field #0 `schema` `bytea` as the
+/// root `SchemaMeta` (any inline Field #0 in `payload` merges on top).
+#[pg_extern(name = "omnibuf_to_json", immutable, parallel_safe)]
+pub fn omnibuf_to_json_native_with_schema(
+    payload: Option<OmniBuf<'_>>,
+    schema_bytes: Option<Bytea<'_>>,
+) -> Option<JsonB> {
+    let payload = payload?;
+    let val = json_codec::decode_omnibuf_to_json_value_with_schema(
+        payload.as_bytes(),
+        schema_bytes.as_ref().map(|s| s.as_bytes()),
+    )
+    .unwrap_or_else(|e| pgrx::error!("omnibuf_to_json failed: {e}"));
+    Some(JsonB(val))
+}
+
+/// Blind-decodes raw `bytea` OmniBuf v1 wire bytes to `jsonb` using an external Field #0 `schema`.
+#[pg_extern(name = "omnibuf_to_json", immutable, parallel_safe)]
+pub fn omnibuf_to_json_bytea_with_schema(
+    payload: Option<Bytea<'_>>,
+    schema_bytes: Option<Bytea<'_>>,
+) -> Option<JsonB> {
+    let payload = payload?;
+    let val = json_codec::decode_omnibuf_to_json_value_with_schema(
+        payload.as_bytes(),
+        schema_bytes.as_ref().map(|s| s.as_bytes()),
+    )
+    .unwrap_or_else(|e| pgrx::error!("omnibuf_to_json failed: {e}"));
+    Some(JsonB(val))
+}
+
 /// Encodes a `jsonb` object into `omnibuf` wire bytes (Field #0 enabled by default).
 #[pg_extern(immutable, strict, parallel_safe)]
 pub fn omnibuf_from_json(val: JsonB, self_describing: default!(bool, true)) -> OmniBufBuf {
@@ -119,6 +151,73 @@ pub fn omnibuf_schema_native(payload: OmniBuf<'_>) -> Option<JsonB> {
 #[pg_extern(name = "omnibuf_schema", immutable, strict, parallel_safe)]
 pub fn omnibuf_schema_bytea(payload: Bytea<'_>) -> Option<JsonB> {
     json_codec::extract_schema_meta_json(payload.as_bytes()).map(JsonB)
+}
+
+// ============================================================================
+// External Field #0 Schema Splitting & Attachment
+// ============================================================================
+
+/// Extracts all top-level Field #0 `SchemaMeta` wire block(s) in canonical OmniBuf v1 wire format
+/// (`0x19 || ByteLen || SchemaMeta_body`), or returns `NULL` if `payload` has no Field #0.
+#[pg_extern(name = "omnibuf_extract_schema", immutable, strict, parallel_safe)]
+pub fn omnibuf_extract_schema_native(payload: OmniBuf<'_>) -> Option<Vec<u8>> {
+    schema::extract_schema(payload.as_bytes(), true)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_extract_schema failed: {e}"))
+}
+
+/// Extracts all top-level Field #0 `SchemaMeta` wire block(s) from raw `bytea`, or `NULL` if absent.
+#[pg_extern(name = "omnibuf_extract_schema", immutable, strict, parallel_safe)]
+pub fn omnibuf_extract_schema_bytea(payload: Bytea<'_>) -> Option<Vec<u8>> {
+    schema::extract_schema(payload.as_bytes(), false)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_extract_schema failed: {e}"))
+}
+
+/// Strips all top-level Field #0 blocks from `payload`, preserving every other field verbatim.
+#[pg_extern(name = "omnibuf_strip_schema", immutable, strict, parallel_safe)]
+pub fn omnibuf_strip_schema_native(payload: OmniBuf<'_>) -> OmniBuf<'static> {
+    let stripped = schema::strip_schema(payload.as_bytes(), true)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_strip_schema failed: {e}"));
+    OmniBuf::from_validated_slice(&stripped)
+}
+
+/// Strips all top-level Field #0 blocks from raw `bytea`, preserving every other field verbatim.
+#[pg_extern(name = "omnibuf_strip_schema", immutable, strict, parallel_safe)]
+pub fn omnibuf_strip_schema_bytea(payload: Bytea<'_>) -> Vec<u8> {
+    schema::strip_schema(payload.as_bytes(), false)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_strip_schema failed: {e}"))
+        .into_owned()
+}
+
+/// Validates external Field #0 `schema`, strips any existing top-level Field #0 from `payload`,
+/// and returns `schema || stripped_payload`. Returns `NULL` if `payload` is `NULL`, or `payload`
+/// unchanged if `schema` is `NULL` or empty.
+#[pg_extern(name = "omnibuf_attach_schema", immutable, parallel_safe)]
+pub fn omnibuf_attach_schema_native(
+    payload: Option<OmniBuf<'_>>,
+    schema_bytes: Option<Bytea<'_>>,
+) -> Option<OmniBuf<'static>> {
+    let payload = payload?;
+    let Some(s) = schema_bytes else {
+        return Some(OmniBuf::from_validated_slice(payload.as_bytes()));
+    };
+    let attached = schema::attach_schema(payload.as_bytes(), s.as_bytes(), true)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_attach_schema failed: {e}"));
+    Some(OmniBuf::from_validated_slice(&attached))
+}
+
+/// Attaches a validated external Field #0 `schema` to raw `bytea` payload.
+#[pg_extern(name = "omnibuf_attach_schema", immutable, parallel_safe)]
+pub fn omnibuf_attach_schema_bytea(
+    payload: Option<Bytea<'_>>,
+    schema_bytes: Option<Bytea<'_>>,
+) -> Option<Vec<u8>> {
+    let payload = payload?;
+    let Some(s) = schema_bytes else {
+        return Some(payload.as_bytes().to_vec());
+    };
+    let attached = schema::attach_schema(payload.as_bytes(), s.as_bytes(), false)
+        .unwrap_or_else(|e| pgrx::error!("omnibuf_attach_schema failed: {e}"));
+    Some(attached.into_owned())
 }
 
 // ============================================================================
@@ -1505,6 +1604,465 @@ mod tests {
                     .unwrap();
             assert!(get_t.is_none(), "expected NULL from omnibuf_get_text");
         }
+    }
+
+    #[pg_test]
+    fn test_schema_extract_strip_attach_roundtrip() {
+        let pkt_f0 = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, true);
+        let pkt_compact = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, false);
+
+        // Extract Field #0 from self-describing packet (both omnibuf and bytea overloads)
+        let extracted_ob: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea::omnibuf)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        let extracted_ba: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(extracted_ob, extracted_ba);
+        assert_eq!(extracted_ob[0], 0x19);
+
+        // Compact packet without Field #0 returns NULL from omnibuf_extract_schema
+        let no_schema: Option<Vec<u8>> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea::omnibuf)",
+            &[pkt_compact.as_slice().into()],
+        )
+        .unwrap();
+        assert!(no_schema.is_none());
+
+        // Strip Field #0 produces exact compact wire bytes
+        let stripped_ob: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_strip_schema($1::bytea::omnibuf)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        let stripped_ba: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_strip_schema($1::bytea)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stripped_ob.0, pkt_compact);
+        assert_eq!(stripped_ba, pkt_compact);
+
+        // Stripping an already-compact packet returns identical bytes
+        let stripped_again: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_strip_schema($1::bytea::omnibuf)",
+            &[pkt_compact.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stripped_again.0, pkt_compact);
+
+        // Attach extracted schema back onto compact packet -> canonical schema || compact bytes
+        let mut expected_attached = Vec::with_capacity(extracted_ob.len() + pkt_compact.len());
+        expected_attached.extend_from_slice(&extracted_ob);
+        expected_attached.extend_from_slice(&pkt_compact);
+
+        let attached: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema($1::bytea::omnibuf, $2::bytea)",
+            &[
+                pkt_compact.as_slice().into(),
+                extracted_ob.as_slice().into(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(attached.0, expected_attached);
+
+        // Decoded JSON and re-extracted schema match original pkt_f0 exactly
+        let orig_json: JsonB = Spi::get_one_with_args(
+            "SELECT omnibuf_to_json($1::bytea::omnibuf)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        let attached_json: JsonB = Spi::get_one_with_args(
+            "SELECT omnibuf_to_json($1::bytea::omnibuf)",
+            &[attached.0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(attached_json.0, orig_json.0);
+
+        let reextracted: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea::omnibuf)",
+            &[attached.0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reextracted, extracted_ob);
+
+        // Attach onto a packet that already has Field #0 replaces existing Field #0 without duplication
+        let reattached: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema($1::bytea::omnibuf, $2::bytea)",
+            &[pkt_f0.as_slice().into(), extracted_ob.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reattached.0, expected_attached);
+
+        // NULL or empty schema leaves payload unchanged; NULL payload returns NULL
+        let unchanged_null: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema($1::bytea::omnibuf, NULL)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unchanged_null.0, pkt_f0);
+
+        let unchanged_empty: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema($1::bytea::omnibuf, '\\x'::bytea)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unchanged_empty.0, pkt_f0);
+
+        let null_payload: Option<OmniBufBuf> = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema(NULL::omnibuf, $1::bytea)",
+            &[extracted_ob.as_slice().into()],
+        )
+        .unwrap();
+        assert!(null_payload.is_none());
+
+        // Multiple top-level Field #0 blocks (including trailing Field #0) extract & strip cleanly
+        let mut multi_f0 = pkt_f0.clone();
+        let mut extra_meta = SchemaMeta::default();
+        extra_meta.fields.insert(99, "extra_tag".into());
+        extra_meta.append_field0(&mut multi_f0).unwrap();
+
+        let multi_schema: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea::omnibuf)",
+            &[multi_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(multi_schema.len() > extracted_ob.len());
+
+        let multi_stripped: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_strip_schema($1::bytea::omnibuf)",
+            &[multi_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(multi_stripped.0, pkt_compact);
+    }
+
+    #[pg_test]
+    fn test_external_schema_3arg_extractors_and_to_json() {
+        let pkt_f0 = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, true);
+        let schema: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_extract_schema($1::bytea::omnibuf)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        let compact: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_strip_schema($1::bytea)",
+            &[pkt_f0.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+
+        // Test all 8 3-arg functions + 2-arg omnibuf_to_json on BOTH omnibuf and bytea overloads
+        for cast in ["$1::bytea::omnibuf", "$1::bytea"] {
+            let asn: i64 = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_uint({cast}, 'asn', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(asn, 64512);
+
+            let rssi: i64 = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_int({cast}, 'rssi_dbm', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rssi, -62);
+
+            let lat: f64 = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_float({cast}, 'location.lat', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert!((lat - 50.1109).abs() < 1e-9);
+
+            let active: bool = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_bool({cast}, 'active', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert!(active);
+
+            let city: String = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_text({cast}, 'location.city', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(city, "FRA");
+
+            let raw_sig: Vec<u8> = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_bytes({cast}, 'raw_sig', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(raw_sig, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+            let wt: String = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_wire_type({cast}, 'location.city', $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(wt, "string");
+
+            let decoded: JsonB = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_to_json({cast}, $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(decoded.0["asn"], 64512);
+            assert_eq!(decoded.0["location"]["city"], "FRA");
+            assert_eq!(decoded.0["rssi_dbm"], -62);
+
+            // NULL schema falls back cleanly to 2-arg / 1-arg behavior
+            let city_null_schema: String = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_text({cast}, '9.3', NULL)"),
+                &[compact.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(city_null_schema, "FRA");
+
+            let city_null_schema_f0: String = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_text({cast}, 'location.city', NULL)"),
+                &[pkt_f0.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(city_null_schema_f0, "FRA");
+
+            let decoded_null_schema: JsonB = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_to_json({cast}, NULL)"),
+                &[compact.as_slice().into()],
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(decoded_null_schema.0["field_9"]["field_3"], "FRA");
+
+            // NULL payload or NULL path returns NULL
+            let null_path: Option<String> = Spi::get_one_with_args(
+                &format!("SELECT omnibuf_get_text({cast}, NULL, $2::bytea)"),
+                &[compact.as_slice().into(), schema.as_slice().into()],
+            )
+            .unwrap();
+            assert!(null_path.is_none());
+        }
+
+        // omnibuf_get_submsg 3-arg (omnibuf and bytea)
+        let sub_ob: OmniBufBuf = Spi::get_one_with_args(
+            "SELECT omnibuf_get_submsg($1::bytea::omnibuf, 'location', $2::bytea)",
+            &[compact.as_slice().into(), schema.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        let sub_ba: Vec<u8> = Spi::get_one_with_args(
+            "SELECT omnibuf_get_submsg($1::bytea, 'location', $2::bytea)",
+            &[compact.as_slice().into(), schema.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sub_ob.0, sub_ba);
+        let sub_city: String = Spi::get_one_with_args(
+            "SELECT omnibuf_get_text($1::bytea, '3')",
+            &[sub_ba.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sub_city, "FRA");
+    }
+
+    #[pg_test]
+    fn test_multi_schema_join_null_fallback_and_inline_override() {
+        // Schema 1: location = #9, city = #3
+        let mut s1_loc = SchemaMeta::default();
+        s1_loc.fields.insert(3, "city".into());
+        let mut s1_root = SchemaMeta {
+            type_name: "PeerV1".into(),
+            ..Default::default()
+        };
+        s1_root.fields.insert(1, "asn".into());
+        s1_root.fields.insert(9, "location".into());
+        s1_root.children.insert(9, s1_loc);
+        let s1_bytes = s1_root.encode_field0().unwrap();
+
+        // Schema 2: location = #4, city = #7 (completely different field IDs!)
+        let mut s2_loc = SchemaMeta::default();
+        s2_loc.fields.insert(7, "city".into());
+        let mut s2_root = SchemaMeta {
+            type_name: "PeerV2".into(),
+            ..Default::default()
+        };
+        s2_root.fields.insert(2, "asn".into());
+        s2_root.fields.insert(4, "location".into());
+        s2_root.children.insert(4, s2_loc);
+        let s2_bytes = s2_root.encode_field0().unwrap();
+
+        // Compact row matching Schema 1
+        let mut enc1 = Encoder::new(32);
+        enc1.write_uint(1, 64512);
+        enc1.begin_sub_msg(9);
+        enc1.write_string(3, "FRA");
+        enc1.end_sub_msg();
+        let row1 = enc1.into_vec();
+
+        // Compact row matching Schema 2
+        let mut enc2 = Encoder::new(32);
+        enc2.write_uint(2, 65001);
+        enc2.begin_sub_msg(4);
+        enc2.write_string(7, "NRT");
+        enc2.end_sub_msg();
+        let row2 = enc2.into_vec();
+
+        // Row 3: uses Schema 1 externally, BUT has inline Field #0 remapping city from #3 to #8!
+        let mut row3 = Vec::new();
+        let mut inline_loc = SchemaMeta::default();
+        inline_loc.fields.insert(3, String::new());
+        inline_loc.fields.insert(8, "city".into());
+        let mut inline_root = SchemaMeta::default();
+        inline_root.children.insert(9, inline_loc);
+        inline_root.append_field0(&mut row3).unwrap();
+        let mut enc3 = Encoder::from_vec(row3);
+        enc3.write_uint(1, 65002);
+        enc3.begin_sub_msg(9);
+        enc3.write_string(3, "STALE_EXT");
+        enc3.write_string(8, "INLINE_WIN");
+        enc3.end_sub_msg();
+        let row3 = enc3.into_vec();
+
+        // Row 4: self-describing packet with NULL schema_id (LEFT JOIN yields NULL meta)
+        let row4 = build_peer_update(65003, "edge-sjc", -40, true, "SJC", 37.36, true);
+
+        Spi::run("CREATE TEMP TABLE test_schemas (id smallint PRIMARY KEY, meta bytea NOT NULL)")
+            .unwrap();
+        Spi::run_with_args(
+            "INSERT INTO test_schemas VALUES (1, $1::bytea), (2, $2::bytea)",
+            &[s1_bytes.as_slice().into(), s2_bytes.as_slice().into()],
+        )
+        .unwrap();
+
+        Spi::run(
+            "CREATE TEMP TABLE test_events (id int PRIMARY KEY, schema_id smallint, payload omnibuf NOT NULL)",
+        )
+        .unwrap();
+        for (id, sid, pkt) in [
+            (1, Some(1i16), &row1),
+            (2, Some(2i16), &row2),
+            (3, Some(1i16), &row3),
+            (4, None, &row4),
+            (5, Some(1i16), &row1),
+            (6, Some(2i16), &row2),
+        ] {
+            Spi::run_with_args(
+                "INSERT INTO test_events VALUES ($1, $2, $3::bytea::omnibuf)",
+                &[id.into(), sid.into(), pkt.as_slice().into()],
+            )
+            .unwrap();
+        }
+
+        // Single query exercising: multi-schema cache slots, inline Field #0 override bailout,
+        // mixed NULL schema fallback without clobbering cache, and cache hits on rows 5 & 6!
+        let got: Vec<(i32, Option<String>, Option<i64>)> = Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT e.id, \
+                            omnibuf_get_text(e.payload, 'location.city', s.meta), \
+                            omnibuf_get_uint(e.payload, 'asn', s.meta) \
+                     FROM test_events e \
+                     LEFT JOIN test_schemas s ON s.id = e.schema_id \
+                     ORDER BY e.id",
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|r| {
+                    (
+                        r.get::<i32>(1).unwrap().unwrap(),
+                        r.get::<String>(2).unwrap(),
+                        r.get::<i64>(3).unwrap(),
+                    )
+                })
+                .collect()
+        });
+        assert_eq!(
+            got,
+            vec![
+                (1, Some("FRA".into()), Some(64512)),
+                (2, Some("NRT".into()), Some(65001)),
+                (3, Some("INLINE_WIN".into()), Some(65002)),
+                (4, Some("SJC".into()), Some(65003)),
+                (5, Some("FRA".into()), Some(64512)),
+                (6, Some("NRT".into()), Some(65001)),
+            ]
+        );
+
+        // Verify omnibuf_to_json(payload, schema) also merges inline Field #0 on top of external schema
+        let merged_json: JsonB = Spi::get_one_with_args(
+            "SELECT omnibuf_to_json($1::bytea::omnibuf, $2::bytea)",
+            &[row3.as_slice().into(), s1_bytes.as_slice().into()],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(merged_json.0["asn"], 65002);
+        assert_eq!(merged_json.0["location"]["city"], "INLINE_WIN");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "external schema must contain only Field #0 blocks")]
+    fn test_attach_schema_rejects_non_field0_payload() {
+        let compact = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, false);
+        let _: Option<OmniBufBuf> = Spi::get_one_with_args(
+            "SELECT omnibuf_attach_schema($1::bytea::omnibuf, $1::bytea)",
+            &[compact.as_slice().into()],
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "invalid")]
+    fn test_get_text_3arg_rejects_corrupt_schema() {
+        let compact = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, false);
+        let corrupt: &[u8] = &[0x19, 0x09, 0xFF, 0xFF];
+        let _: Option<String> = Spi::get_one_with_args(
+            "SELECT omnibuf_get_text($1::bytea::omnibuf, 'location.city', $2::bytea)",
+            &[compact.as_slice().into(), corrupt.into()],
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "external schema must contain only Field #0 blocks")]
+    fn test_to_json_2arg_rejects_non_field0_schema() {
+        let compact = build_peer_update(64512, "edge-fra-01", -62, true, "FRA", 50.1109, false);
+        let _: Option<JsonB> = Spi::get_one_with_args(
+            "SELECT omnibuf_to_json($1::bytea::omnibuf, $1::bytea)",
+            &[compact.as_slice().into()],
+        )
+        .unwrap();
     }
 }
 

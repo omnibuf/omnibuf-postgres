@@ -354,6 +354,35 @@ pub(crate) fn resolve_segments_from_field0<const N: usize>(
     (depth > 0).then_some(depth)
 }
 
+/// Resolves a dot-separated `path` purely from a parsed `SchemaMeta`, writing resolved numeric
+/// field IDs into `out[..depth]`. Returns `None` if any segment cannot be resolved from `meta`.
+pub(crate) fn resolve_segments_from_schema_meta<const N: usize>(
+    meta: &SchemaMeta,
+    path: &[u8],
+    out: &mut [u32; N],
+) -> Option<usize> {
+    let path_str = core::str::from_utf8(path).ok()?;
+    if path_str.is_empty() {
+        return None;
+    }
+    let mut active_meta: Option<&SchemaMeta> = Some(meta);
+    let mut depth = 0usize;
+    let mut iter = path_str.split('.').peekable();
+
+    while let Some(seg) = iter.next() {
+        if seg.is_empty() || depth >= N {
+            return None;
+        }
+        let fnum = resolve_segment_num(seg, active_meta)?;
+        out[depth] = fnum;
+        depth += 1;
+        if iter.peek().is_some() {
+            active_meta = active_meta.and_then(|m| m.children.get(&fnum));
+        }
+    }
+    (depth > 0).then_some(depth)
+}
+
 /// Scans `packet[pos..]` for a single (non-repeated) `WireSubMsg` with `target` field number.
 /// Pre-validated (`trusted`) fast path: skips all non-target fields with register-only width math
 /// and zero container-header re-validation.
@@ -1215,9 +1244,21 @@ fn resolve_mixed_segments<'a, 's, I>(
 where
     I: IntoIterator<Item = &'s str>,
 {
+    resolve_mixed_segments_with_meta(packet, segments, None, trusted)
+}
+
+fn resolve_mixed_segments_with_meta<'a, 's, I>(
+    packet: &'a [u8],
+    segments: I,
+    inherited_root: Option<SchemaMeta>,
+    trusted: bool,
+) -> Option<ResolvedField<'a>>
+where
+    I: IntoIterator<Item = &'s str>,
+{
     let mut iter = segments.into_iter().peekable();
     let mut cur: Cow<'a, [u8]> = Cow::Borrowed(packet);
-    let mut cur_meta = effective_meta(packet, None);
+    let mut cur_meta = effective_meta(packet, inherited_root);
 
     while let Some(seg) = iter.next() {
         let fnum = resolve_segment_num(seg, cur_meta.as_ref())?;
@@ -1238,6 +1279,31 @@ where
         cur_meta = effective_meta(&cur, child_inherited);
     }
     None
+}
+
+/// Resolves a dot-separated path using a pre-validated optional external Field #0 `ext_schema`
+/// as the root `SchemaMeta` (any inline Field #0 in `packet` merges on top).
+#[inline]
+pub fn resolve_dot_path_with_schema_ex<'a>(
+    packet: &'a [u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<ResolvedField<'a>> {
+    let Some(schema_bytes) = ext_schema.filter(|s| !s.is_empty()) else {
+        return resolve_dot_path_ex(packet, path, trusted);
+    };
+    if path.is_empty() {
+        return None;
+    }
+
+    let mut stack_nums = [0u32; 16];
+    if let Some(count) = parse_numeric_dot_path(path, &mut stack_nums) {
+        return resolve_numeric_slice(packet, &stack_nums[..count], trusted);
+    }
+
+    let ext_meta = read_field0_schema_meta(schema_bytes);
+    resolve_mixed_segments_with_meta(packet, path.split('.'), ext_meta, trusted)
 }
 
 #[inline]
@@ -1405,6 +1471,171 @@ pub fn get_submsg_by_num(packet: &[u8], field_num: i32) -> Option<Vec<u8>> {
     let fnum = field_num as u32;
     let sub = read_sub_msg_u32(packet, fnum)?;
     Some(sub.into_owned())
+}
+
+/// Extracts a `WireUint` / `WireFixed32` / `WireFixed64` field as `u64` using an optional
+/// pre-validated external Field #0 schema.
+#[inline]
+pub fn get_uint_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<u64> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    match wt {
+        WIRE_UINT => decode_varint(val_slice).map(|(v, _)| v),
+        WIRE_FIXED32 => {
+            let raw: [u8; 4] = val_slice.get(..4)?.try_into().ok()?;
+            Some(u64::from(u32::from_le_bytes(raw)))
+        }
+        WIRE_FIXED64 => {
+            let raw: [u8; 8] = val_slice.get(..8)?.try_into().ok()?;
+            Some(u64::from_le_bytes(raw))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a `WireSint` / `WireSfixed32` / `WireSfixed64` field as `i64` using an optional
+/// pre-validated external Field #0 schema.
+#[inline]
+pub fn get_int_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<i64> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    match wt {
+        WIRE_SINT => decode_varint(val_slice).map(|(v, _)| decode_zigzag(v)),
+        WIRE_SFIXED32 => {
+            let raw: [u8; 4] = val_slice.get(..4)?.try_into().ok()?;
+            Some(i64::from(i32::from_le_bytes(raw)))
+        }
+        WIRE_SFIXED64 => {
+            let raw: [u8; 8] = val_slice.get(..8)?.try_into().ok()?;
+            Some(i64::from_le_bytes(raw))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a `WireFloat32` / `WireFloat64` field as `f64` using an optional pre-validated
+/// external Field #0 schema.
+#[inline]
+pub fn get_float_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<f64> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    match wt {
+        WIRE_FLOAT32 => {
+            let raw: [u8; 4] = val_slice.get(..4)?.try_into().ok()?;
+            Some(f64::from(f32::from_bits(u32::from_le_bytes(raw))))
+        }
+        WIRE_FLOAT64 => {
+            let raw: [u8; 8] = val_slice.get(..8)?.try_into().ok()?;
+            Some(f64::from_bits(u64::from_le_bytes(raw)))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts a `WireString` field using an optional pre-validated external Field #0 schema.
+#[inline]
+pub fn get_text_with_schema_ex<'a>(
+    packet: &'a [u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<Cow<'a, str>> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    match resolved.container {
+        Cow::Borrowed(slice) => {
+            let (val_slice, wt) = locate_field_u32_ex(slice, resolved.field_num, trusted)?;
+            if wt != WIRE_STRING {
+                return None;
+            }
+            let s = read_wire_string(val_slice, trusted)?;
+            Some(Cow::Borrowed(s))
+        }
+        Cow::Owned(vec) => {
+            let (val_slice, wt) = locate_field_u32_ex(&vec, resolved.field_num, trusted)?;
+            if wt != WIRE_STRING {
+                return None;
+            }
+            let s = read_wire_string(val_slice, trusted)?;
+            Some(Cow::Owned(s.to_owned()))
+        }
+    }
+}
+
+/// Extracts a `WireBytes` field using an optional pre-validated external Field #0 schema.
+#[inline]
+pub fn get_bytes_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<Vec<u8>> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (val_slice, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    if wt != WIRE_BYTES {
+        return None;
+    }
+    let (b, _) = read_len_slice(val_slice, 0, 0).ok()?;
+    Some(b.to_vec())
+}
+
+/// Extracts a `WireBoolFalse` / `WireBoolTrue` field using an optional pre-validated external
+/// Field #0 schema.
+#[inline]
+pub fn get_bool_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<bool> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (_, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    match wt {
+        WIRE_BOOL_FALSE => Some(false),
+        WIRE_BOOL_TRUE => Some(true),
+        _ => None,
+    }
+}
+
+/// Extracts raw nested `WireSubMsg` bytes using an optional pre-validated external Field #0 schema.
+#[inline]
+pub fn get_submsg_with_ext_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<Vec<u8>> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let sub = read_sub_msg_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    Some(sub.into_owned())
+}
+
+/// Returns the canonical OmniBuf wire type name at `path` using an optional pre-validated external
+/// Field #0 schema.
+#[inline]
+pub fn get_wire_type_with_schema_ex(
+    packet: &[u8],
+    path: &str,
+    ext_schema: Option<&[u8]>,
+    trusted: bool,
+) -> Option<&'static str> {
+    let resolved = resolve_dot_path_with_schema_ex(packet, path, ext_schema, trusted)?;
+    let (_, wt) = locate_field_u32_ex(&resolved.container, resolved.field_num, trusted)?;
+    wire_type_name(wt)
 }
 
 /// Returns the canonical OmniBuf wire type name at `path`, or `None` if absent.

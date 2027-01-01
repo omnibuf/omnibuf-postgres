@@ -2,7 +2,7 @@
   "name": "omnibuf",
   "abstract": "Native PostgreSQL extension for the OmniBuf v1 binary serialization format",
   "description": "Adds a native omnibuf varlena data type, JSONB casts, operators, Field #0 schema inspection, and zero-decode wire splicing to PostgreSQL 15-19.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "maintainer": [
     "Kevin McDonald <noreply@omnibuf.com>"
   ],
@@ -11,7 +11,7 @@
     "omnibuf": {
       "abstract": "Native omnibuf varlena type and SQL functions",
       "file": "omnibuf.control",
-      "version": "0.1.1"
+      "version": "0.1.2"
     }
   },
   "prereqs": {

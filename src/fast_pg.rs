@@ -7,20 +7,21 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use omnibuf_core::validate_field0;
 use omnibuf_core::wire::{
     decode_varint, decode_zigzag, validate_utf8, MAX_FIELD_NUMBER, WIRE_BOOL_FALSE, WIRE_BOOL_TRUE,
     WIRE_BYTES, WIRE_FIXED32, WIRE_FIXED64, WIRE_FLOAT32, WIRE_FLOAT64, WIRE_SFIXED32,
     WIRE_SFIXED64, WIRE_SINT, WIRE_STRING, WIRE_UINT,
 };
+use omnibuf_core::{read_field0_schema_meta, validate_field0};
 use pgrx::prelude::*;
 
 use crate::path::{
     self, bytes_eq_fast, format_i64_stack, format_u64_stack, parse_numeric_dot_path_bytes,
-    read_leading_field0, resolve_segments_from_field0, walk_and_locate_trusted,
-    walk_and_locate_untrusted, walk_to_submsg_trusted, walk_to_submsg_untrusted, wire_type_name,
-    LocatedField, WalkBail,
+    read_leading_field0, resolve_segments_from_field0, resolve_segments_from_schema_meta,
+    walk_and_locate_trusted, walk_and_locate_untrusted, walk_to_submsg_trusted,
+    walk_to_submsg_untrusted, wire_type_name, LocatedField, WalkBail,
 };
+use crate::schema::validate_and_inspect_external_schema;
 
 #[cfg_attr(target_os = "windows", link(name = "postgres"))]
 unsafe extern "C-unwind" {
@@ -41,6 +42,8 @@ const F0_INLINE_CAP: usize = 512;
 
 const CACHE_NUMERIC: u8 = 1;
 const CACHE_FIELD0: u8 = 2;
+const CACHE_EXT_SCHEMA: u8 = 3;
+const CACHE_EXT_NUMERIC: u8 = 4;
 
 #[repr(C)]
 struct Field0Slot {
@@ -113,7 +116,7 @@ struct PathQueryCache {
     f0_count: u8,
     f0_next: u8,
     path_is_const: u8,
-    _pad: u8,
+    schema_is_const: u8,
     nums: [u32; MAX_CACHED_DEPTH],
     path_bytes: [u8; MAX_CACHED_PATH_BYTES],
     slots: [Field0Slot; F0_SLOTS],
@@ -133,12 +136,12 @@ impl PathQueryCache {
     }
 }
 
-/// Checks whether argument #1 (`field_path`) in `flinfo->fn_expr` is a compile-time SQL `Const`
-/// literal (for example `'9.3'` or `'location.city'`), allowing subsequent rows in the same query
-/// to skip unpacking and comparing argument #1 entirely.
+/// Checks whether argument `arg_idx` in `flinfo->fn_expr` is a compile-time SQL `Const`
+/// literal (for example `'9.3'`, `'location.city'`, or a constant schema `bytea`), allowing
+/// subsequent rows in the same query to skip unpacking and comparing that argument entirely.
 #[cold]
 #[inline(never)]
-unsafe fn is_arg1_const(flinfo: *mut pg_sys::FmgrInfo) -> bool {
+unsafe fn is_arg_const(flinfo: *mut pg_sys::FmgrInfo, arg_idx: usize) -> bool {
     let expr = unsafe { (*flinfo).fn_expr };
     if expr.is_null() {
         return false;
@@ -151,11 +154,15 @@ unsafe fn is_arg1_const(flinfo: *mut pg_sys::FmgrInfo) -> bool {
     } else {
         return false;
     };
-    if args.is_null() || unsafe { (*args).length < 2 } {
+    if args.is_null() || unsafe { (*args).length <= arg_idx as i32 } {
         return false;
     }
-    let arg1 = unsafe { (*(*args).elements.add(1)).ptr_value.cast::<pg_sys::Node>() };
-    !arg1.is_null() && unsafe { (*arg1).type_ == pg_sys::NodeTag::T_Const }
+    let arg = unsafe {
+        (*(*args).elements.add(arg_idx))
+            .ptr_value
+            .cast::<pg_sys::Node>()
+    };
+    !arg.is_null() && unsafe { (*arg).type_ == pg_sys::NodeTag::T_Const }
 }
 
 // ============================================================================
@@ -167,6 +174,14 @@ unsafe fn arg_datum(fcinfo: pg_sys::FunctionCallInfo, idx: usize) -> pg_sys::Dat
     unsafe {
         let args_ptr: *const pg_sys::NullableDatum = ptr::addr_of!((*fcinfo).args).cast();
         (*args_ptr.add(idx)).value
+    }
+}
+
+#[inline(always)]
+unsafe fn arg_is_null(fcinfo: pg_sys::FunctionCallInfo, idx: usize) -> bool {
+    unsafe {
+        let args_ptr: *const pg_sys::NullableDatum = ptr::addr_of!((*fcinfo).args).cast();
+        (*args_ptr.add(idx)).isnull
     }
 }
 
@@ -572,7 +587,8 @@ unsafe fn cache_init_or_update_locate<'a, const TRUSTED: bool>(
                 cache.path_len = path_bytes.len() as u16;
                 cache.f0_count = 0;
                 cache.f0_next = 0;
-                cache.path_is_const = u8::from(unsafe { is_arg1_const(flinfo) });
+                cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+                cache.schema_is_const = 0;
                 cache.nums[..depth].copy_from_slice(&nums[..depth]);
                 cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
             }
@@ -604,7 +620,8 @@ unsafe fn cache_init_or_update_locate<'a, const TRUSTED: bool>(
             cache.path_len = path_bytes.len() as u16;
             cache.f0_count = 0;
             cache.f0_next = 0;
-            cache.path_is_const = u8::from(unsafe { is_arg1_const(flinfo) });
+            cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+            cache.schema_is_const = 0;
             cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
             if !fn_mcxt.is_null() && unsafe { cache.slots[0].store(fn_mcxt, f0_body, &nums, depth) }
             {
@@ -752,7 +769,8 @@ unsafe fn cache_init_or_update_submsg<'a, const TRUSTED: bool>(
                 cache.path_len = path_bytes.len() as u16;
                 cache.f0_count = 0;
                 cache.f0_next = 0;
-                cache.path_is_const = u8::from(unsafe { is_arg1_const(flinfo) });
+                cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+                cache.schema_is_const = 0;
                 cache.nums[..depth].copy_from_slice(&nums[..depth]);
                 cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
             }
@@ -784,7 +802,8 @@ unsafe fn cache_init_or_update_submsg<'a, const TRUSTED: bool>(
             cache.path_len = path_bytes.len() as u16;
             cache.f0_count = 0;
             cache.f0_next = 0;
-            cache.path_is_const = u8::from(unsafe { is_arg1_const(flinfo) });
+            cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+            cache.schema_is_const = 0;
             cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
             if !fn_mcxt.is_null() && unsafe { cache.slots[0].store(fn_mcxt, f0_body, &nums, depth) }
             {
@@ -795,6 +814,769 @@ unsafe fn cache_init_or_update_submsg<'a, const TRUSTED: bool>(
     }
 
     match walk_submsg::<TRUSTED, true>(packet, after_f0, &nums[..depth]) {
+        Ok(Some(sub)) => FastSubMsg::Found(sub),
+        Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+        Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
+    }
+}
+
+// ============================================================================
+// External Field #0 Schema Cached Path Resolution Engine (3-arg Overloads)
+// ============================================================================
+
+#[inline(always)]
+unsafe fn fn_extra_is_ext(fcinfo: pg_sys::FunctionCallInfo) -> bool {
+    let flinfo = unsafe { (*fcinfo).flinfo };
+    if flinfo.is_null() {
+        return false;
+    }
+    let extra = unsafe { (*flinfo).fn_extra };
+    if extra.is_null() {
+        return false;
+    }
+    let kind = unsafe { (*extra.cast::<PathQueryCache>()).kind };
+    kind == CACHE_EXT_SCHEMA || kind == CACHE_EXT_NUMERIC
+}
+
+/// Validates `schema_bytes` and resolves `path_bytes` into `nums[..depth]`.
+/// Raises a PostgreSQL error if `schema_bytes` is malformed or contains non-Field-#0 data.
+#[cold]
+#[inline(never)]
+fn validate_ext_schema_and_resolve(
+    schema_bytes: &[u8],
+    path_bytes: &[u8],
+    nums: &mut [u32; MAX_CACHED_DEPTH],
+) -> Option<usize> {
+    unsafe {
+        pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+            let single_body = match validate_and_inspect_external_schema(schema_bytes) {
+                Ok(opt) => opt,
+                Err(e) => pgrx::error!("{e}"),
+            };
+            if let Some(f0_body) = single_body {
+                resolve_segments_from_field0(f0_body, path_bytes, nums)
+            } else if let Some(meta) = read_field0_schema_meta(schema_bytes) {
+                resolve_segments_from_schema_meta(&meta, path_bytes, nums)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Validates `schema_bytes` without resolving a path (used for numeric paths or empty paths).
+#[cold]
+#[inline(never)]
+fn validate_ext_schema_only(schema_bytes: &[u8]) {
+    unsafe {
+        pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+            if let Err(e) = validate_and_inspect_external_schema(schema_bytes) {
+                pgrx::error!("{e}");
+            }
+        })
+    }
+}
+
+type FastLocateExtResult<'a> = (
+    FastLocate<'a>,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+);
+
+#[inline(always)]
+unsafe fn fast_locate_ext_from_fcinfo<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+) -> FastLocateExtResult<'a> {
+    let flinfo = unsafe { (*fcinfo).flinfo };
+    if !flinfo.is_null() {
+        let extra = unsafe { (*flinfo).fn_extra };
+        if !extra.is_null() {
+            let cache = unsafe { &mut *extra.cast::<PathQueryCache>() };
+            if cache.path_is_const != 0 && cache.f0_count > 0 {
+                if cache.kind == CACHE_EXT_SCHEMA {
+                    if cache.schema_is_const != 0 {
+                        let slot0 = &cache.slots[0];
+                        let nums = unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                        let res = match walk_locate::<TRUSTED, true>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (
+                            res,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
+                    let (schema_bytes, s_det, s_raw) =
+                        unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+                    if schema_bytes.is_empty() {
+                        return (
+                            FastLocate::Fallback,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            s_det,
+                            s_raw,
+                        );
+                    }
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                        let res = match walk_locate::<TRUSTED, true>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_locate::<TRUSTED, true>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                }
+                if cache.kind == CACHE_EXT_NUMERIC {
+                    if cache.schema_is_const != 0 {
+                        let nums = cache.nums_slice();
+                        let res = match walk_locate::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (
+                            res,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
+                    let (schema_bytes, s_det, s_raw) =
+                        unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+                    if schema_bytes.is_empty() {
+                        let nums = cache.nums_slice();
+                        let res = match walk_locate::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = cache.nums_slice();
+                        let res = match walk_locate::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_locate::<TRUSTED, false>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                }
+            }
+        }
+    }
+
+    unsafe { fast_locate_ext_non_const::<TRUSTED>(fcinfo, packet) }
+}
+
+#[inline(never)]
+unsafe fn fast_locate_ext_non_const<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+) -> FastLocateExtResult<'a> {
+    let (path_bytes, path_det, path_raw) = unsafe { unpack_varlena(arg_datum(fcinfo, 1)) };
+    let (schema_bytes, s_det, s_raw) = unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+
+    if schema_bytes.is_empty() {
+        return (FastLocate::Fallback, path_det, path_raw, s_det, s_raw);
+    }
+
+    let flinfo = unsafe { (*fcinfo).flinfo };
+    if !flinfo.is_null() {
+        let extra = unsafe { (*flinfo).fn_extra };
+        if !extra.is_null() {
+            let cache = unsafe { &mut *extra.cast::<PathQueryCache>() };
+            if (cache.kind == CACHE_EXT_SCHEMA || cache.kind == CACHE_EXT_NUMERIC)
+                && (cache.path_is_const != 0 || bytes_eq_fast(cache.path_slice(), path_bytes))
+            {
+                if cache.kind == CACHE_EXT_SCHEMA {
+                    if cache.f0_count > 0 {
+                        let slot0 = &cache.slots[0];
+                        if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                            let nums =
+                                unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                            let res = match walk_locate::<TRUSTED, true>(packet, 0, nums) {
+                                Ok(Some(loc)) => FastLocate::Found(loc),
+                                Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                                Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                    FastLocate::Fallback
+                                }
+                            };
+                            return (res, path_det, path_raw, s_det, s_raw);
+                        }
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_locate::<TRUSTED, true>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, path_det, path_raw, s_det, s_raw);
+                }
+                if cache.f0_count > 0 {
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = cache.nums_slice();
+                        let res = match walk_locate::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(loc)) => FastLocate::Found(loc),
+                            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastLocate::Fallback
+                            }
+                        };
+                        return (res, path_det, path_raw, s_det, s_raw);
+                    }
+                }
+                let res = unsafe {
+                    cache_ext_schema_miss_locate::<TRUSTED, false>(
+                        cache,
+                        (*flinfo).fn_mcxt,
+                        packet,
+                        schema_bytes,
+                    )
+                };
+                return (res, path_det, path_raw, s_det, s_raw);
+            }
+        }
+    }
+
+    let res = unsafe {
+        cache_init_or_update_ext_locate::<TRUSTED>(fcinfo, packet, path_bytes, schema_bytes)
+    };
+    (res, path_det, path_raw, s_det, s_raw)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_ext_schema_miss_locate<'a, const TRUSTED: bool, const BAIL_ON_F0: bool>(
+    cache: &mut PathQueryCache,
+    fn_mcxt: pg_sys::MemoryContext,
+    packet: &'a [u8],
+    schema_bytes: &[u8],
+) -> FastLocate<'a> {
+    let count = usize::from(cache.f0_count);
+    for slot in cache.slots.iter().take(count).skip(1) {
+        if bytes_eq_fast(unsafe { slot.f0_slice() }, schema_bytes) {
+            let nums = if BAIL_ON_F0 {
+                unsafe { slot.nums.get_unchecked(..usize::from(slot.depth)) }
+            } else {
+                cache.nums_slice()
+            };
+            return match walk_locate::<TRUSTED, BAIL_ON_F0>(packet, 0, nums) {
+                Ok(Some(loc)) => FastLocate::Found(loc),
+                Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+                Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastLocate::Fallback,
+            };
+        }
+    }
+
+    if !BAIL_ON_F0 {
+        validate_ext_schema_only(schema_bytes);
+        let depth = usize::from(cache.depth);
+        if !fn_mcxt.is_null() {
+            let slot_idx = usize::from(cache.f0_next);
+            let nums_copy = cache.nums;
+            if unsafe { cache.slots[slot_idx].store(fn_mcxt, schema_bytes, &nums_copy, depth) } {
+                if (cache.f0_count as usize) < F0_SLOTS {
+                    cache.f0_count += 1;
+                }
+                cache.f0_next = ((slot_idx + 1) % F0_SLOTS) as u8;
+            }
+        }
+        return match walk_locate::<TRUSTED, false>(packet, 0, cache.nums_slice()) {
+            Ok(Some(loc)) => FastLocate::Found(loc),
+            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastLocate::Fallback,
+        };
+    }
+
+    let mut nums = [0u32; MAX_CACHED_DEPTH];
+    let Some(depth) = validate_ext_schema_and_resolve(schema_bytes, cache.path_slice(), &mut nums)
+    else {
+        return FastLocate::Fallback;
+    };
+
+    if !fn_mcxt.is_null() {
+        let slot_idx = usize::from(cache.f0_next);
+        if unsafe { cache.slots[slot_idx].store(fn_mcxt, schema_bytes, &nums, depth) } {
+            if (cache.f0_count as usize) < F0_SLOTS {
+                cache.f0_count += 1;
+            }
+            cache.f0_next = ((slot_idx + 1) % F0_SLOTS) as u8;
+        }
+    }
+
+    match walk_locate::<TRUSTED, true>(packet, 0, &nums[..depth]) {
+        Ok(Some(loc)) => FastLocate::Found(loc),
+        Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+        Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastLocate::Fallback,
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_init_or_update_ext_locate<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+    path_bytes: &[u8],
+    schema_bytes: &[u8],
+) -> FastLocate<'a> {
+    if path_bytes.is_empty() {
+        validate_ext_schema_only(schema_bytes);
+        return FastLocate::NotFound;
+    }
+
+    let mut nums = [0u32; MAX_CACHED_DEPTH];
+    if let Some(depth) = parse_numeric_dot_path_bytes(path_bytes, &mut nums) {
+        validate_ext_schema_only(schema_bytes);
+        if path_bytes.len() <= MAX_CACHED_PATH_BYTES {
+            if let Some(cache) = unsafe { get_or_alloc_cache(fcinfo) } {
+                let flinfo = unsafe { (*fcinfo).flinfo };
+                let fn_mcxt = unsafe { (*flinfo).fn_mcxt };
+                cache.kind = CACHE_EXT_NUMERIC;
+                cache.depth = depth as u8;
+                cache.path_len = path_bytes.len() as u16;
+                cache.f0_count = 0;
+                cache.f0_next = 0;
+                cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+                cache.schema_is_const = u8::from(unsafe { is_arg_const(flinfo, 2) });
+                cache.nums[..depth].copy_from_slice(&nums[..depth]);
+                cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
+                if !fn_mcxt.is_null()
+                    && unsafe { cache.slots[0].store(fn_mcxt, schema_bytes, &nums, depth) }
+                {
+                    cache.f0_count = 1;
+                    cache.f0_next = 1;
+                }
+            }
+        }
+        return match walk_locate::<TRUSTED, false>(packet, 0, &nums[..depth]) {
+            Ok(Some(loc)) => FastLocate::Found(loc),
+            Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastLocate::Fallback,
+        };
+    }
+
+    let Some(depth) = validate_ext_schema_and_resolve(schema_bytes, path_bytes, &mut nums) else {
+        return FastLocate::Fallback;
+    };
+
+    if path_bytes.len() <= MAX_CACHED_PATH_BYTES {
+        if let Some(cache) = unsafe { get_or_alloc_cache(fcinfo) } {
+            let flinfo = unsafe { (*fcinfo).flinfo };
+            let fn_mcxt = unsafe { (*flinfo).fn_mcxt };
+            cache.kind = CACHE_EXT_SCHEMA;
+            cache.depth = 0;
+            cache.path_len = path_bytes.len() as u16;
+            cache.f0_count = 0;
+            cache.f0_next = 0;
+            cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+            cache.schema_is_const = u8::from(unsafe { is_arg_const(flinfo, 2) });
+            cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
+            if !fn_mcxt.is_null()
+                && unsafe { cache.slots[0].store(fn_mcxt, schema_bytes, &nums, depth) }
+            {
+                cache.f0_count = 1;
+                cache.f0_next = 1;
+            }
+        }
+    }
+
+    match walk_locate::<TRUSTED, true>(packet, 0, &nums[..depth]) {
+        Ok(Some(loc)) => FastLocate::Found(loc),
+        Ok(None) | Err(WalkBail::Malformed) => FastLocate::NotFound,
+        Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastLocate::Fallback,
+    }
+}
+
+type FastSubMsgExtResult<'a> = (
+    FastSubMsg<'a>,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+    *mut pg_sys::varlena,
+);
+
+#[inline(always)]
+unsafe fn fast_submsg_ext_from_fcinfo<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+) -> FastSubMsgExtResult<'a> {
+    let flinfo = unsafe { (*fcinfo).flinfo };
+    if !flinfo.is_null() {
+        let extra = unsafe { (*flinfo).fn_extra };
+        if !extra.is_null() {
+            let cache = unsafe { &mut *extra.cast::<PathQueryCache>() };
+            if cache.path_is_const != 0 && cache.f0_count > 0 {
+                if cache.kind == CACHE_EXT_SCHEMA {
+                    if cache.schema_is_const != 0 {
+                        let slot0 = &cache.slots[0];
+                        let nums = unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                        let res = match walk_submsg::<TRUSTED, true>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (
+                            res,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
+                    let (schema_bytes, s_det, s_raw) =
+                        unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+                    if schema_bytes.is_empty() {
+                        return (
+                            FastSubMsg::Fallback,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            s_det,
+                            s_raw,
+                        );
+                    }
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                        let res = match walk_submsg::<TRUSTED, true>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_submsg::<TRUSTED, true>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                }
+                if cache.kind == CACHE_EXT_NUMERIC {
+                    if cache.schema_is_const != 0 {
+                        let nums = cache.nums_slice();
+                        let res = match walk_submsg::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (
+                            res,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        );
+                    }
+                    let (schema_bytes, s_det, s_raw) =
+                        unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+                    if schema_bytes.is_empty() {
+                        let nums = cache.nums_slice();
+                        let res = match walk_submsg::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = cache.nums_slice();
+                        let res = match walk_submsg::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_submsg::<TRUSTED, false>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, ptr::null_mut(), ptr::null_mut(), s_det, s_raw);
+                }
+            }
+        }
+    }
+
+    unsafe { fast_submsg_ext_non_const::<TRUSTED>(fcinfo, packet) }
+}
+
+#[inline(never)]
+unsafe fn fast_submsg_ext_non_const<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+) -> FastSubMsgExtResult<'a> {
+    let (path_bytes, path_det, path_raw) = unsafe { unpack_varlena(arg_datum(fcinfo, 1)) };
+    let (schema_bytes, s_det, s_raw) = unsafe { unpack_varlena(arg_datum(fcinfo, 2)) };
+
+    if schema_bytes.is_empty() {
+        return (FastSubMsg::Fallback, path_det, path_raw, s_det, s_raw);
+    }
+
+    let flinfo = unsafe { (*fcinfo).flinfo };
+    if !flinfo.is_null() {
+        let extra = unsafe { (*flinfo).fn_extra };
+        if !extra.is_null() {
+            let cache = unsafe { &mut *extra.cast::<PathQueryCache>() };
+            if (cache.kind == CACHE_EXT_SCHEMA || cache.kind == CACHE_EXT_NUMERIC)
+                && (cache.path_is_const != 0 || bytes_eq_fast(cache.path_slice(), path_bytes))
+            {
+                if cache.kind == CACHE_EXT_SCHEMA {
+                    if cache.f0_count > 0 {
+                        let slot0 = &cache.slots[0];
+                        if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                            let nums =
+                                unsafe { slot0.nums.get_unchecked(..usize::from(slot0.depth)) };
+                            let res = match walk_submsg::<TRUSTED, true>(packet, 0, nums) {
+                                Ok(Some(sub)) => FastSubMsg::Found(sub),
+                                Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                                Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                    FastSubMsg::Fallback
+                                }
+                            };
+                            return (res, path_det, path_raw, s_det, s_raw);
+                        }
+                    }
+                    let res = unsafe {
+                        cache_ext_schema_miss_submsg::<TRUSTED, true>(
+                            cache,
+                            (*flinfo).fn_mcxt,
+                            packet,
+                            schema_bytes,
+                        )
+                    };
+                    return (res, path_det, path_raw, s_det, s_raw);
+                }
+                if cache.f0_count > 0 {
+                    let slot0 = &cache.slots[0];
+                    if bytes_eq_fast(unsafe { slot0.f0_slice() }, schema_bytes) {
+                        let nums = cache.nums_slice();
+                        let res = match walk_submsg::<TRUSTED, false>(packet, 0, nums) {
+                            Ok(Some(sub)) => FastSubMsg::Found(sub),
+                            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => {
+                                FastSubMsg::Fallback
+                            }
+                        };
+                        return (res, path_det, path_raw, s_det, s_raw);
+                    }
+                }
+                let res = unsafe {
+                    cache_ext_schema_miss_submsg::<TRUSTED, false>(
+                        cache,
+                        (*flinfo).fn_mcxt,
+                        packet,
+                        schema_bytes,
+                    )
+                };
+                return (res, path_det, path_raw, s_det, s_raw);
+            }
+        }
+    }
+
+    let res = unsafe {
+        cache_init_or_update_ext_submsg::<TRUSTED>(fcinfo, packet, path_bytes, schema_bytes)
+    };
+    (res, path_det, path_raw, s_det, s_raw)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_ext_schema_miss_submsg<'a, const TRUSTED: bool, const BAIL_ON_F0: bool>(
+    cache: &mut PathQueryCache,
+    fn_mcxt: pg_sys::MemoryContext,
+    packet: &'a [u8],
+    schema_bytes: &[u8],
+) -> FastSubMsg<'a> {
+    let count = usize::from(cache.f0_count);
+    for slot in cache.slots.iter().take(count).skip(1) {
+        if bytes_eq_fast(unsafe { slot.f0_slice() }, schema_bytes) {
+            let nums = if BAIL_ON_F0 {
+                unsafe { slot.nums.get_unchecked(..usize::from(slot.depth)) }
+            } else {
+                cache.nums_slice()
+            };
+            return match walk_submsg::<TRUSTED, BAIL_ON_F0>(packet, 0, nums) {
+                Ok(Some(sub)) => FastSubMsg::Found(sub),
+                Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+                Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
+            };
+        }
+    }
+
+    if !BAIL_ON_F0 {
+        validate_ext_schema_only(schema_bytes);
+        let depth = usize::from(cache.depth);
+        if !fn_mcxt.is_null() {
+            let slot_idx = usize::from(cache.f0_next);
+            let nums_copy = cache.nums;
+            if unsafe { cache.slots[slot_idx].store(fn_mcxt, schema_bytes, &nums_copy, depth) } {
+                if (cache.f0_count as usize) < F0_SLOTS {
+                    cache.f0_count += 1;
+                }
+                cache.f0_next = ((slot_idx + 1) % F0_SLOTS) as u8;
+            }
+        }
+        return match walk_submsg::<TRUSTED, false>(packet, 0, cache.nums_slice()) {
+            Ok(Some(sub)) => FastSubMsg::Found(sub),
+            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
+        };
+    }
+
+    let mut nums = [0u32; MAX_CACHED_DEPTH];
+    let Some(depth) = validate_ext_schema_and_resolve(schema_bytes, cache.path_slice(), &mut nums)
+    else {
+        return FastSubMsg::Fallback;
+    };
+
+    if !fn_mcxt.is_null() {
+        let slot_idx = usize::from(cache.f0_next);
+        if unsafe { cache.slots[slot_idx].store(fn_mcxt, schema_bytes, &nums, depth) } {
+            if (cache.f0_count as usize) < F0_SLOTS {
+                cache.f0_count += 1;
+            }
+            cache.f0_next = ((slot_idx + 1) % F0_SLOTS) as u8;
+        }
+    }
+
+    match walk_submsg::<TRUSTED, true>(packet, 0, &nums[..depth]) {
+        Ok(Some(sub)) => FastSubMsg::Found(sub),
+        Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+        Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_init_or_update_ext_submsg<'a, const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+    packet: &'a [u8],
+    path_bytes: &[u8],
+    schema_bytes: &[u8],
+) -> FastSubMsg<'a> {
+    if path_bytes.is_empty() {
+        validate_ext_schema_only(schema_bytes);
+        return FastSubMsg::NotFound;
+    }
+
+    let mut nums = [0u32; MAX_CACHED_DEPTH];
+    if let Some(depth) = parse_numeric_dot_path_bytes(path_bytes, &mut nums) {
+        validate_ext_schema_only(schema_bytes);
+        if path_bytes.len() <= MAX_CACHED_PATH_BYTES {
+            if let Some(cache) = unsafe { get_or_alloc_cache(fcinfo) } {
+                let flinfo = unsafe { (*fcinfo).flinfo };
+                let fn_mcxt = unsafe { (*flinfo).fn_mcxt };
+                cache.kind = CACHE_EXT_NUMERIC;
+                cache.depth = depth as u8;
+                cache.path_len = path_bytes.len() as u16;
+                cache.f0_count = 0;
+                cache.f0_next = 0;
+                cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+                cache.schema_is_const = u8::from(unsafe { is_arg_const(flinfo, 2) });
+                cache.nums[..depth].copy_from_slice(&nums[..depth]);
+                cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
+                if !fn_mcxt.is_null()
+                    && unsafe { cache.slots[0].store(fn_mcxt, schema_bytes, &nums, depth) }
+                {
+                    cache.f0_count = 1;
+                    cache.f0_next = 1;
+                }
+            }
+        }
+        return match walk_submsg::<TRUSTED, false>(packet, 0, &nums[..depth]) {
+            Ok(Some(sub)) => FastSubMsg::Found(sub),
+            Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
+            Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
+        };
+    }
+
+    let Some(depth) = validate_ext_schema_and_resolve(schema_bytes, path_bytes, &mut nums) else {
+        return FastSubMsg::Fallback;
+    };
+
+    if path_bytes.len() <= MAX_CACHED_PATH_BYTES {
+        if let Some(cache) = unsafe { get_or_alloc_cache(fcinfo) } {
+            let flinfo = unsafe { (*fcinfo).flinfo };
+            let fn_mcxt = unsafe { (*flinfo).fn_mcxt };
+            cache.kind = CACHE_EXT_SCHEMA;
+            cache.depth = 0;
+            cache.path_len = path_bytes.len() as u16;
+            cache.f0_count = 0;
+            cache.f0_next = 0;
+            cache.path_is_const = u8::from(unsafe { is_arg_const(flinfo, 1) });
+            cache.schema_is_const = u8::from(unsafe { is_arg_const(flinfo, 2) });
+            cache.path_bytes[..path_bytes.len()].copy_from_slice(path_bytes);
+            if !fn_mcxt.is_null()
+                && unsafe { cache.slots[0].store(fn_mcxt, schema_bytes, &nums, depth) }
+            {
+                cache.f0_count = 1;
+                cache.f0_next = 1;
+            }
+        }
+    }
+
+    match walk_submsg::<TRUSTED, true>(packet, 0, &nums[..depth]) {
         Ok(Some(sub)) => FastSubMsg::Found(sub),
         Ok(None) | Err(WalkBail::Malformed) => FastSubMsg::NotFound,
         Err(WalkBail::ExtraField0 | WalkBail::MergedSubMsg) => FastSubMsg::Fallback,
@@ -1539,6 +2321,467 @@ unsafe fn exec_wire_type<const TRUSTED: bool>(fcinfo: pg_sys::FunctionCallInfo) 
 }
 
 // ============================================================================
+// 3-Argument External Field #0 Schema Extractors
+// ============================================================================
+
+#[inline(always)]
+unsafe fn with_ext_fallback_args<R, F>(fcinfo: pg_sys::FunctionCallInfo, f: F) -> R
+where
+    F: FnOnce(&str, Option<&[u8]>) -> R,
+    R: Default,
+{
+    unsafe {
+        let (pth, p_det, p_raw) = unpack_varlena(arg_datum(fcinfo, 1));
+        let (sch_opt, s_det, s_raw) = if arg_is_null(fcinfo, 2) {
+            (None, ptr::null_mut(), ptr::null_mut())
+        } else {
+            let (s, sd, sr) = unpack_varlena(arg_datum(fcinfo, 2));
+            ((!s.is_empty()).then_some(s), sd, sr)
+        };
+        let out = core::str::from_utf8(pth)
+            .ok()
+            .map(|path_str| f(path_str, sch_opt))
+            .unwrap_or_default();
+        free_if_detoasted(p_det, p_raw);
+        free_if_detoasted(s_det, s_raw);
+        out
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_text_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_text::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        match located {
+            FastLocate::Found(loc) => {
+                if loc.wire_type != WIRE_STRING || (!TRUSTED && validate_utf8(loc.payload).is_err())
+                {
+                    free_if_detoasted(pkt_det, pkt_raw);
+                    free_if_detoasted(path_det, path_raw);
+                    free_if_detoasted(schema_det, schema_raw);
+                    return return_null(fcinfo);
+                }
+                let d = alloc_pg_varlena_pof(loc.payload);
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_datum(fcinfo, d)
+            }
+            FastLocate::NotFound => {
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_null(fcinfo)
+            }
+            FastLocate::Fallback => {
+                let res = pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                    with_ext_fallback_args(fcinfo, |path_str, ext| {
+                        path::get_text_with_schema_ex(packet, path_str, ext, TRUSTED)
+                            .map(|s| alloc_pg_varlena_guarded(s.as_bytes()))
+                    })
+                });
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                match res {
+                    Some(d) => return_datum(fcinfo, d),
+                    None => return_null(fcinfo),
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_uint_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_uint::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        let val: Option<u64> = match located {
+            FastLocate::Found(loc) => match loc.wire_type {
+                WIRE_UINT => decode_varint(loc.payload).map(|(v, _)| v),
+                WIRE_FIXED32 => <[u8; 4]>::try_from(loc.payload)
+                    .ok()
+                    .map(|r| u64::from(u32::from_le_bytes(r))),
+                WIRE_FIXED64 => <[u8; 8]>::try_from(loc.payload)
+                    .ok()
+                    .map(u64::from_le_bytes),
+                _ => None,
+            },
+            FastLocate::NotFound => None,
+            FastLocate::Fallback => pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                with_ext_fallback_args(fcinfo, |path_str, ext| {
+                    path::get_uint_with_schema_ex(packet, path_str, ext, TRUSTED)
+                })
+            }),
+        };
+        free_if_detoasted(pkt_det, pkt_raw);
+        free_if_detoasted(path_det, path_raw);
+        free_if_detoasted(schema_det, schema_raw);
+        match val {
+            Some(u) => match i64::try_from(u) {
+                Ok(i) => return_datum(fcinfo, i.into_datum().unwrap()),
+                Err(_) => report_u64_overflow(u),
+            },
+            None => return_null(fcinfo),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_int_ext<const TRUSTED: bool>(fcinfo: pg_sys::FunctionCallInfo) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_int::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        let val: Option<i64> = match located {
+            FastLocate::Found(loc) => match loc.wire_type {
+                WIRE_SINT => decode_varint(loc.payload).map(|(v, _)| decode_zigzag(v)),
+                WIRE_SFIXED32 => <[u8; 4]>::try_from(loc.payload)
+                    .ok()
+                    .map(|r| i64::from(i32::from_le_bytes(r))),
+                WIRE_SFIXED64 => <[u8; 8]>::try_from(loc.payload)
+                    .ok()
+                    .map(i64::from_le_bytes),
+                _ => None,
+            },
+            FastLocate::NotFound => None,
+            FastLocate::Fallback => pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                with_ext_fallback_args(fcinfo, |path_str, ext| {
+                    path::get_int_with_schema_ex(packet, path_str, ext, TRUSTED)
+                })
+            }),
+        };
+        free_if_detoasted(pkt_det, pkt_raw);
+        free_if_detoasted(path_det, path_raw);
+        free_if_detoasted(schema_det, schema_raw);
+        match val {
+            Some(i) => return_datum(fcinfo, i.into_datum().unwrap()),
+            None => return_null(fcinfo),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_float_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_float::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        let val: Option<f64> = match located {
+            FastLocate::Found(loc) => match loc.wire_type {
+                WIRE_FLOAT32 => <[u8; 4]>::try_from(loc.payload)
+                    .ok()
+                    .map(|r| f64::from(f32::from_bits(u32::from_le_bytes(r)))),
+                WIRE_FLOAT64 => <[u8; 8]>::try_from(loc.payload)
+                    .ok()
+                    .map(|r| f64::from_bits(u64::from_le_bytes(r))),
+                _ => None,
+            },
+            FastLocate::NotFound => None,
+            FastLocate::Fallback => pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                with_ext_fallback_args(fcinfo, |path_str, ext| {
+                    path::get_float_with_schema_ex(packet, path_str, ext, TRUSTED)
+                })
+            }),
+        };
+        free_if_detoasted(pkt_det, pkt_raw);
+        free_if_detoasted(path_det, path_raw);
+        free_if_detoasted(schema_det, schema_raw);
+        match val {
+            Some(f) => return_datum(fcinfo, f.into_datum().unwrap()),
+            None => return_null(fcinfo),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_bool_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_bool::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        let val: Option<bool> = match located {
+            FastLocate::Found(loc) => match loc.wire_type {
+                WIRE_BOOL_FALSE => Some(false),
+                WIRE_BOOL_TRUE => Some(true),
+                _ => None,
+            },
+            FastLocate::NotFound => None,
+            FastLocate::Fallback => pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                with_ext_fallback_args(fcinfo, |path_str, ext| {
+                    path::get_bool_with_schema_ex(packet, path_str, ext, TRUSTED)
+                })
+            }),
+        };
+        free_if_detoasted(pkt_det, pkt_raw);
+        free_if_detoasted(path_det, path_raw);
+        free_if_detoasted(schema_det, schema_raw);
+        match val {
+            Some(b) => return_datum(fcinfo, pg_sys::Datum::from(usize::from(b))),
+            None => return_null(fcinfo),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_bytes_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_bytes::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        match located {
+            FastLocate::Found(loc) => {
+                if loc.wire_type != WIRE_BYTES {
+                    free_if_detoasted(pkt_det, pkt_raw);
+                    free_if_detoasted(path_det, path_raw);
+                    free_if_detoasted(schema_det, schema_raw);
+                    return return_null(fcinfo);
+                }
+                let d = alloc_pg_varlena_pof(loc.payload);
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_datum(fcinfo, d)
+            }
+            FastLocate::NotFound => {
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_null(fcinfo)
+            }
+            FastLocate::Fallback => {
+                let res = pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                    with_ext_fallback_args(fcinfo, |path_str, ext| {
+                        path::get_bytes_with_schema_ex(packet, path_str, ext, TRUSTED)
+                            .map(|b| alloc_pg_varlena_guarded(&b))
+                    })
+                });
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                match res {
+                    Some(d) => return_datum(fcinfo, d),
+                    None => return_null(fcinfo),
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_get_submsg_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_get_submsg::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastSubMsg::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_submsg_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        match located {
+            FastSubMsg::Found(sub) => {
+                let d = alloc_pg_varlena_pof(sub);
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_datum(fcinfo, d)
+            }
+            FastSubMsg::NotFound => {
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                return_null(fcinfo)
+            }
+            FastSubMsg::Fallback => {
+                let res = pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                    with_ext_fallback_args(fcinfo, |path_str, ext| {
+                        path::get_submsg_with_ext_schema_ex(packet, path_str, ext, TRUSTED)
+                            .map(|sub| alloc_pg_varlena_guarded(&sub))
+                    })
+                });
+                free_if_detoasted(pkt_det, pkt_raw);
+                free_if_detoasted(path_det, path_raw);
+                free_if_detoasted(schema_det, schema_raw);
+                match res {
+                    Some(d) => return_datum(fcinfo, d),
+                    None => return_null(fcinfo),
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn exec_wire_type_ext<const TRUSTED: bool>(
+    fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    unsafe {
+        if arg_is_null(fcinfo, 0) || arg_is_null(fcinfo, 1) {
+            return return_null(fcinfo);
+        }
+        let null_schema = arg_is_null(fcinfo, 2);
+        if null_schema && !fn_extra_is_ext(fcinfo) {
+            return exec_wire_type::<TRUSTED>(fcinfo);
+        }
+        let (packet, pkt_det, pkt_raw) = unpack_varlena(arg_datum(fcinfo, 0));
+        let (located, path_det, path_raw, schema_det, schema_raw) = if null_schema {
+            (
+                FastLocate::Fallback,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } else {
+            fast_locate_ext_from_fcinfo::<TRUSTED>(fcinfo, packet)
+        };
+        let name: Option<&'static str> = match located {
+            FastLocate::Found(loc) => wire_type_name(loc.wire_type),
+            FastLocate::NotFound => None,
+            FastLocate::Fallback => pg_sys::submodules::panic::pgrx_extern_c_guard(|| {
+                with_ext_fallback_args(fcinfo, |path_str, ext| {
+                    path::get_wire_type_with_schema_ex(packet, path_str, ext, TRUSTED)
+                })
+            }),
+        };
+        free_if_detoasted(pkt_det, pkt_raw);
+        free_if_detoasted(path_det, path_raw);
+        free_if_detoasted(schema_det, schema_raw);
+        match name {
+            Some(s) => {
+                let d = alloc_pg_varlena_pof(s.as_bytes());
+                return_datum(fcinfo, d)
+            }
+            None => return_null(fcinfo),
+        }
+    }
+}
+
+// ============================================================================
 // Exported PostgreSQL V1 Symbols (`pg_finfo_*` + `*_wrapper`)
 // ============================================================================
 
@@ -1708,6 +2951,104 @@ export_pg_v1!(
     false
 );
 
+// 3-arg external Field #0 schema typed path extractors (omnibuf & bytea overloads)
+export_pg_v1!(
+    omnibuf_get_uint_ext_native_wrapper,
+    pg_finfo_omnibuf_get_uint_ext_native_wrapper,
+    exec_get_uint_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_uint_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_uint_ext_bytea_wrapper,
+    exec_get_uint_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_int_ext_native_wrapper,
+    pg_finfo_omnibuf_get_int_ext_native_wrapper,
+    exec_get_int_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_int_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_int_ext_bytea_wrapper,
+    exec_get_int_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_float_ext_native_wrapper,
+    pg_finfo_omnibuf_get_float_ext_native_wrapper,
+    exec_get_float_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_float_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_float_ext_bytea_wrapper,
+    exec_get_float_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_text_ext_native_wrapper,
+    pg_finfo_omnibuf_get_text_ext_native_wrapper,
+    exec_get_text_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_text_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_text_ext_bytea_wrapper,
+    exec_get_text_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_bytes_ext_native_wrapper,
+    pg_finfo_omnibuf_get_bytes_ext_native_wrapper,
+    exec_get_bytes_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_bytes_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_bytes_ext_bytea_wrapper,
+    exec_get_bytes_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_bool_ext_native_wrapper,
+    pg_finfo_omnibuf_get_bool_ext_native_wrapper,
+    exec_get_bool_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_bool_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_bool_ext_bytea_wrapper,
+    exec_get_bool_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_get_submsg_ext_native_wrapper,
+    pg_finfo_omnibuf_get_submsg_ext_native_wrapper,
+    exec_get_submsg_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_get_submsg_ext_bytea_wrapper,
+    pg_finfo_omnibuf_get_submsg_ext_bytea_wrapper,
+    exec_get_submsg_ext,
+    false
+);
+export_pg_v1!(
+    omnibuf_wire_type_ext_native_wrapper,
+    pg_finfo_omnibuf_wire_type_ext_native_wrapper,
+    exec_wire_type_ext,
+    true
+);
+export_pg_v1!(
+    omnibuf_wire_type_ext_bytea_wrapper,
+    pg_finfo_omnibuf_wire_type_ext_bytea_wrapper,
+    exec_wire_type_ext,
+    false
+);
+
 // ============================================================================
 // SQL Function Registrations
 // ============================================================================
@@ -1778,6 +3119,71 @@ extension_sql!(
     CREATE FUNCTION omnibuf_wire_type(payload bytea, field_path text) RETURNS text
         IMMUTABLE STRICT PARALLEL SAFE
         LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_wire_type_bytea_wrapper';
+
+    -- 3-arg external Field #0 schema typed path extractors (non-STRICT: NULL schema falls back to 2-arg)
+    CREATE FUNCTION omnibuf_get_uint(payload omnibuf, field_path text, schema bytea) RETURNS bigint
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_uint_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_uint(payload bytea, field_path text, schema bytea) RETURNS bigint
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_uint_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_int(payload omnibuf, field_path text, schema bytea) RETURNS bigint
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_int_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_int(payload bytea, field_path text, schema bytea) RETURNS bigint
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_int_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_float(payload omnibuf, field_path text, schema bytea) RETURNS double precision
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_float_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_float(payload bytea, field_path text, schema bytea) RETURNS double precision
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_float_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_text(payload omnibuf, field_path text, schema bytea) RETURNS text
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_text_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_text(payload bytea, field_path text, schema bytea) RETURNS text
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_text_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_bytes(payload omnibuf, field_path text, schema bytea) RETURNS bytea
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_bytes_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_bytes(payload bytea, field_path text, schema bytea) RETURNS bytea
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_bytes_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_bool(payload omnibuf, field_path text, schema bytea) RETURNS boolean
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_bool_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_bool(payload bytea, field_path text, schema bytea) RETURNS boolean
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_bool_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_get_submsg(payload omnibuf, field_path text, schema bytea) RETURNS omnibuf
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_submsg_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_get_submsg(payload bytea, field_path text, schema bytea) RETURNS bytea
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_get_submsg_ext_bytea_wrapper';
+
+    CREATE FUNCTION omnibuf_wire_type(payload omnibuf, field_path text, schema bytea) RETURNS text
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_wire_type_ext_native_wrapper';
+
+    CREATE FUNCTION omnibuf_wire_type(payload bytea, field_path text, schema bytea) RETURNS text
+        IMMUTABLE PARALLEL SAFE
+        LANGUAGE c AS 'MODULE_PATHNAME', 'omnibuf_wire_type_ext_bytea_wrapper';
 
     -- Operator backing functions (-> and ->>)
     CREATE FUNCTION omnibuf_op_arrow_int(payload omnibuf, field_num integer) RETURNS omnibuf

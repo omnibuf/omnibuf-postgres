@@ -13,7 +13,10 @@ use omnibuf_core::wire::{
     WIRE_BOOL_FALSE, WIRE_BOOL_TRUE, WIRE_BYTES, WIRE_FLOAT64, WIRE_SINT, WIRE_STRING,
     WIRE_SUB_MSG, WIRE_UINT,
 };
-use omnibuf_core::{decode_blind_json, read_field0_schema_meta, SchemaMeta};
+use omnibuf_core::{
+    decode_blind_json, decode_blind_with_options, read_field0_schema_meta, stringify_blind_json,
+    DecodeBlindOptions, SchemaMeta,
+};
 use serde_json::{Map, Value};
 
 fn parse_explicit_field_number(key: &str) -> Option<u32> {
@@ -592,6 +595,31 @@ pub fn encode_json_str_to_omnibuf(
 /// Blind-decodes an OmniBuf v1 packet into a `serde_json::Value`.
 pub fn decode_omnibuf_to_json_value(bytes: &[u8]) -> Result<Value, String> {
     let json_str = decode_blind_json(bytes).map_err(|e| e.to_string())?;
+    serde_json::from_str(&json_str).map_err(|e| format!("invalid decoded JSON: {e}"))
+}
+
+/// Blind-decodes an OmniBuf v1 packet into a `serde_json::Value` using an optional external
+/// Field #0 `schema` as the root `SchemaMeta` (any inline Field #0 in `bytes` merges on top).
+pub fn decode_omnibuf_to_json_value_with_schema(
+    bytes: &[u8],
+    schema: Option<&[u8]>,
+) -> Result<Value, String> {
+    let ext_meta = match schema {
+        Some(s) if !s.is_empty() => {
+            crate::schema::validate_external_schema(s)?;
+            read_field0_schema_meta(s)
+        }
+        _ => return decode_omnibuf_to_json_value(bytes),
+    };
+    let decoded = decode_blind_with_options(
+        bytes,
+        DecodeBlindOptions {
+            inherited_schema: ext_meta.as_ref(),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let json_str = stringify_blind_json(&decoded, None, false);
     serde_json::from_str(&json_str).map_err(|e| format!("invalid decoded JSON: {e}"))
 }
 
