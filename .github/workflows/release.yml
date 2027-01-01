@@ -86,7 +86,9 @@ jobs:
           cargo pgrx package --pg-config "${PG_CONFIG}" --no-default-features --features "${PG_VER}"
           PKG_DIR="target/release/omnibuf-${PG_VER}"
           ARCHIVE="omnibuf-postgres-${TAG}-${PG_VER}-${{ matrix.arch }}.tar.gz"
+          LATEST_ARCHIVE="omnibuf-postgres-${PG_VER}-${{ matrix.arch }}.tar.gz"
           tar -czf "${ARCHIVE}" -C "${PKG_DIR}" .
+          cp "${ARCHIVE}" "${LATEST_ARCHIVE}"
       - uses: actions/upload-artifact@v7
         with:
           name: pkg-${{ matrix.pg }}-${{ matrix.arch }}
