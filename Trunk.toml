@@ -1,0 +1,15 @@
+[extension]
+name = "omnibuf"
+version = "0.1.0"
+repository = "https://github.com/omnibuf/omnibuf-postgres"
+license = "Apache-2.0"
+description = "PostgreSQL extension for the OmniBuf v1 binary serialization format"
+homepage = "https://omnibuf.com/tooling/databases"
+documentation = "https://omnibuf.com/tooling/databases"
+categories = ["data_transformations"]
+
+[build]
+postgres_version = "17"
+platform = "linux/amd64"
+dockerfile = "Dockerfile"
+install_command = "cargo pgrx install --release --no-default-features --features pg17"

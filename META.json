@@ -1,0 +1,48 @@
+{
+  "name": "omnibuf",
+  "abstract": "Native PostgreSQL extension for the OmniBuf v1 binary serialization format",
+  "description": "Adds a native omnibuf varlena data type, JSONB casts, operators, Field #0 schema inspection, and zero-decode wire splicing to PostgreSQL 15-19.",
+  "version": "0.1.0",
+  "maintainer": [
+    "Kevin McDonald <noreply@omnibuf.com>"
+  ],
+  "license": "apache_2_0",
+  "provides": {
+    "omnibuf": {
+      "abstract": "Native omnibuf varlena type and SQL functions",
+      "file": "omnibuf.control",
+      "version": "0.1.0"
+    }
+  },
+  "prereqs": {
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "15.0.0"
+      }
+    }
+  },
+  "resources": {
+    "homepage": "https://omnibuf.com/tooling/databases",
+    "bugtracker": {
+      "web": "https://github.com/omnibuf/omnibuf-postgres/issues"
+    },
+    "repository": {
+      "url": "https://github.com/omnibuf/omnibuf-postgres.git",
+      "web": "https://github.com/omnibuf/omnibuf-postgres",
+      "type": "git"
+    }
+  },
+  "generated_by": "OmniBuf",
+  "meta-spec": {
+    "version": "1.0.0",
+    "url": "https://pgxn.org/meta/spec.txt"
+  },
+  "tags": [
+    "omnibuf",
+    "binary",
+    "serialization",
+    "protobuf",
+    "jsonb",
+    "pgrx"
+  ]
+}

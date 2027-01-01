@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "Apache-2.0"
+publish = false
 description = "PostgreSQL extension for the OmniBuf v1 binary serialization format"
 repository = "https://github.com/omnibuf/omnibuf-postgres"
 homepage = "https://omnibuf.com/tooling/databases"
