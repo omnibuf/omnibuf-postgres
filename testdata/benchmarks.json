@@ -1,12 +1,13 @@
 {
-  "generated_at": "2027-01-01T10:54:28.687462+00:00",
+  "generated_at": "2027-01-01T11:23:18.874572+00:00",
   "environment": {
     "postgresql_version": "17.12",
     "os": "Darwin",
     "arch": "arm64",
     "rows": 1000000,
     "matched_rows": 100000,
-    "runs_per_query": 5
+    "runs_per_query": 5,
+    "pgproto_included": true
   },
   "storage": {
     "omnibuf_compact": {
@@ -31,177 +32,247 @@
     },
     "expression_index_bytes": {
       "omnibuf": 6963200,
-      "jsonb": 6963200
+      "jsonb": 6963200,
+      "pgproto": 6963200
+    },
+    "pgproto": {
+      "total_relation_bytes": 372506624,
+      "heap_bytes": 372367360,
+      "avg_payload_bytes": 322.2
     }
   },
   "queries": {
     "seq_scan_single_worker": {
       "omnibuf_compact_numeric_path": {
-        "median_ms": 159.42,
-        "min_ms": 157.91,
-        "max_ms": 160.72,
+        "median_ms": 151.79,
+        "min_ms": 150.47,
+        "max_ms": 152.82,
         "samples_ms": [
-          159.42,
-          160.72,
-          160.34,
-          158.99,
-          157.91
+          151.79,
+          150.47,
+          152.26,
+          152.82,
+          151.18
         ]
       },
       "omnibuf_field0_named_path": {
-        "median_ms": 189.82,
-        "min_ms": 187.1,
-        "max_ms": 191.26,
+        "median_ms": 195.46,
+        "min_ms": 195.24,
+        "max_ms": 200.16,
         "samples_ms": [
-          189.82,
-          187.91,
-          187.1,
-          191.11,
-          191.26
+          195.56,
+          195.24,
+          195.38,
+          195.46,
+          200.16
         ]
       },
       "jsonb_nested_extract": {
-        "median_ms": 463.49,
-        "min_ms": 447.89,
-        "max_ms": 469.05,
+        "median_ms": 443.11,
+        "min_ms": 441.96,
+        "max_ms": 452.12,
         "samples_ms": [
-          468.2,
-          463.49,
-          447.89,
-          459.08,
-          469.05
+          443.11,
+          441.96,
+          451.23,
+          452.12,
+          442.22
         ]
       },
-      "omnibuf_compact_speedup_vs_jsonb": 2.91
+      "omnibuf_compact_speedup_vs_jsonb": 2.92,
+      "pgproto_protobuf": {
+        "median_ms": 993.55,
+        "min_ms": 985.04,
+        "max_ms": 1008.49,
+        "samples_ms": [
+          1008.49,
+          993.55,
+          989.64,
+          1000.75,
+          985.04
+        ]
+      },
+      "omnibuf_compact_speedup_vs_pgproto": 6.55
     },
     "seq_scan_parallel": {
       "omnibuf_compact_numeric_path": {
-        "median_ms": 63.04,
-        "min_ms": 61.75,
-        "max_ms": 63.46,
+        "median_ms": 58.19,
+        "min_ms": 57.88,
+        "max_ms": 58.86,
         "samples_ms": [
-          63.46,
-          63.37,
-          61.84,
-          61.75,
-          63.04
+          57.88,
+          58.19,
+          57.95,
+          58.86,
+          58.86
         ]
       },
       "omnibuf_field0_named_path": {
-        "median_ms": 80.06,
-        "min_ms": 76.08,
-        "max_ms": 81.88,
+        "median_ms": 74.68,
+        "min_ms": 73.77,
+        "max_ms": 76.73,
         "samples_ms": [
-          76.08,
-          78.06,
-          80.06,
-          80.52,
-          81.88
+          76.26,
+          74.24,
+          76.73,
+          74.68,
+          73.77
         ]
       },
       "jsonb_nested_extract": {
-        "median_ms": 166.83,
-        "min_ms": 165.73,
-        "max_ms": 174.6,
+        "median_ms": 162.9,
+        "min_ms": 161.65,
+        "max_ms": 169.27,
         "samples_ms": [
-          166.44,
-          166.83,
-          165.73,
-          171.66,
-          174.6
+          162.9,
+          162.52,
+          164.64,
+          169.27,
+          161.65
         ]
       },
-      "omnibuf_compact_speedup_vs_jsonb": 2.65
+      "omnibuf_compact_speedup_vs_jsonb": 2.8,
+      "pgproto_protobuf": {
+        "median_ms": 348.02,
+        "min_ms": 345.19,
+        "max_ms": 354.22,
+        "samples_ms": [
+          346.81,
+          345.19,
+          348.02,
+          348.37,
+          354.22
+        ]
+      },
+      "omnibuf_compact_speedup_vs_pgproto": 5.98
     },
     "group_by_single_worker": {
       "omnibuf_compact_numeric_path": {
-        "median_ms": 239.2,
-        "min_ms": 229.49,
-        "max_ms": 273.46,
+        "median_ms": 224.78,
+        "min_ms": 221.68,
+        "max_ms": 227.72,
         "samples_ms": [
-          273.46,
-          246.63,
-          239.2,
-          234.29,
-          229.49
+          221.68,
+          224.23,
+          227.72,
+          224.78,
+          227.59
         ]
       },
       "omnibuf_field0_named_path": {
-        "median_ms": 279.9,
-        "min_ms": 274.51,
-        "max_ms": 282.78,
+        "median_ms": 263.24,
+        "min_ms": 260.76,
+        "max_ms": 264.82,
         "samples_ms": [
-          279.9,
-          282.78,
-          281.74,
-          274.51,
-          274.72
+          260.76,
+          263.24,
+          262.73,
+          264.82,
+          263.44
         ]
       },
       "jsonb_nested_extract": {
-        "median_ms": 646.33,
-        "min_ms": 636.07,
-        "max_ms": 677.99,
+        "median_ms": 607.57,
+        "min_ms": 600.37,
+        "max_ms": 633.81,
         "samples_ms": [
-          646.33,
-          677.99,
-          653.88,
-          636.07,
-          644.79
+          633.81,
+          630.52,
+          606.08,
+          607.57,
+          600.37
         ]
       },
-      "omnibuf_compact_speedup_vs_jsonb": 2.7
+      "omnibuf_compact_speedup_vs_jsonb": 2.7,
+      "pgproto_protobuf": {
+        "median_ms": 1069.46,
+        "min_ms": 1064.76,
+        "max_ms": 1069.95,
+        "samples_ms": [
+          1066.7,
+          1069.46,
+          1069.95,
+          1069.85,
+          1064.76
+        ]
+      },
+      "omnibuf_compact_speedup_vs_pgproto": 4.76
     },
     "group_by_parallel": {
       "omnibuf_compact_numeric_path": {
-        "median_ms": 88.98,
-        "min_ms": 86.71,
-        "max_ms": 93.25,
+        "median_ms": 83.24,
+        "min_ms": 82.56,
+        "max_ms": 83.93,
         "samples_ms": [
-          92.39,
-          93.25,
-          87.5,
-          88.98,
-          86.71
+          83.93,
+          83.24,
+          82.58,
+          82.56,
+          83.8
         ]
       },
       "jsonb_nested_extract": {
-        "median_ms": 645.58,
-        "min_ms": 630.19,
-        "max_ms": 653.98,
+        "median_ms": 610.96,
+        "min_ms": 602.61,
+        "max_ms": 650.63,
         "samples_ms": [
-          634.18,
-          651.74,
-          653.98,
-          645.58,
-          630.19
+          607.58,
+          614.74,
+          602.61,
+          610.96,
+          650.63
         ]
       },
-      "omnibuf_compact_speedup_vs_jsonb": 7.26
+      "omnibuf_compact_speedup_vs_jsonb": 7.34,
+      "pgproto_protobuf": {
+        "median_ms": 375.5,
+        "min_ms": 374.49,
+        "max_ms": 375.82,
+        "samples_ms": [
+          375.5,
+          374.49,
+          375.62,
+          374.54,
+          375.82
+        ]
+      },
+      "omnibuf_compact_speedup_vs_pgproto": 4.51
     },
     "expression_index_scan": {
       "omnibuf_compact": {
-        "median_ms": 17.89,
-        "min_ms": 17.75,
-        "max_ms": 18.62,
+        "median_ms": 17.36,
+        "min_ms": 17.23,
+        "max_ms": 17.66,
         "samples_ms": [
-          18.62,
-          18.04,
-          17.89,
-          17.75,
-          17.87
+          17.23,
+          17.28,
+          17.36,
+          17.66,
+          17.51
         ]
       },
       "jsonb": {
-        "median_ms": 32.2,
-        "min_ms": 28.31,
-        "max_ms": 44.76,
+        "median_ms": 28.07,
+        "min_ms": 27.75,
+        "max_ms": 42.67,
         "samples_ms": [
-          44.76,
-          40.28,
-          28.31,
-          30.97,
-          32.2
+          42.67,
+          37.87,
+          27.94,
+          27.75,
+          28.07
+        ]
+      },
+      "pgproto_protobuf": {
+        "median_ms": 16.7,
+        "min_ms": 16.48,
+        "max_ms": 17.72,
+        "samples_ms": [
+          17.72,
+          16.87,
+          16.63,
+          16.7,
+          16.48
         ]
       }
     }

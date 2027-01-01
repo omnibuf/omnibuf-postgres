@@ -41,7 +41,8 @@ trap 'cargo pgrx stop "${PG_VER}" >/dev/null 2>&1 || true' EXIT
 "${PSQL}" -h localhost -p "${PORT}" -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE ${DB};"
 
 PG_VERSION_STR="$("${PSQL}" -h localhost -p "${PORT}" -d "${DB}" -tAc "SHOW server_version;")"
-echo "Running ${ROWS}-row benchmark on PostgreSQL ${PG_VERSION_STR} (port ${PORT})..."
+HAS_PGPROTO="$("${PSQL}" -h localhost -p "${PORT}" -d "${DB}" -tAc "SELECT count(*) FROM pg_available_extensions WHERE name = 'pgproto';")"
+echo "Running ${ROWS}-row benchmark on PostgreSQL ${PG_VERSION_STR} (port ${PORT}, pgproto=${HAS_PGPROTO})..."
 
 "${PSQL}" -h localhost -p "${PORT}" -d "${DB}" -v ON_ERROR_STOP=1 <<SQL
 CREATE EXTENSION omnibuf;
@@ -150,17 +151,113 @@ VACUUM ANALYZE bench_omnibuf_f0;
 VACUUM ANALYZE bench_jsonb;
 SQL
 
-python3 - "${PSQL}" "${PORT}" "${DB}" "${ROWS}" "${RUNS}" "${PG_VERSION_STR}" "${OUT_JSON}" <<'PY'
+python3 - "${PSQL}" "${PORT}" "${DB}" "${ROWS}" "${RUNS}" "${PG_VERSION_STR}" "${OUT_JSON}" "${HAS_PGPROTO}" <<'PY'
 import json
 import platform
+import shutil
 import statistics
+import struct
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 
-psql, port, db, rows_s, runs_s, pg_ver, out_path = sys.argv[1:]
+psql, port, db, rows_s, runs_s, pg_ver, out_path, has_pgproto_s = sys.argv[1:]
 rows = int(rows_s)
 runs = int(runs_s)
+has_pgproto = int(has_pgproto_s) > 0
+
+PEER_PROTO = """syntax = "proto3";
+package omnibuf.bench;
+
+message Location {
+  string region = 1;
+  string datacenter = 2;
+  string city = 3;
+  uint32 rack = 4;
+  float latitude = 5;
+  float longitude = 6;
+}
+
+message Neighbor {
+  uint32 peer_asn = 1;
+  string router = 2;
+  uint32 latency_us = 3;
+  bool established = 4;
+}
+
+message PeerUpdate {
+  uint32 asn = 1;
+  string router_id = 2;
+  bool active = 3;
+  uint64 uptime_sec = 4;
+  sint32 rssi_dbm = 5;
+  double cpu_load = 6;
+  repeated string tags = 7;
+  repeated uint32 prefixes = 8;
+  Location location = 9;
+  repeated Neighbor neighbors = 10;
+  uint64 sequence = 11;
+}
+"""
+
+def _pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while n > 0x7F:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+def _pb_zigzag32(n: int) -> int:
+    return (n << 1) ^ (n >> 31) if n >= 0 else ((-n) << 1) - 1
+
+def _pb_ld(field: int, data: bytes) -> bytes:
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(data)) + data
+
+def encode_peer_protobuf(idx: int, city: str, region: str, dc: str, lat: float, lon: float) -> bytes:
+    c_low = city.lower()
+    loc = (
+        _pb_ld(1, region.encode("utf-8"))
+        + _pb_ld(2, dc.encode("utf-8"))
+        + _pb_ld(3, city.encode("utf-8"))
+        + _pb_varint((4 << 3) | 0) + _pb_varint(42)
+        + _pb_varint((5 << 3) | 5) + struct.pack("<f", lat)
+        + _pb_varint((6 << 3) | 5) + struct.pack("<f", lon)
+    )
+    nbrs = [
+        (3356, f"ae0.{c_low}1.level3.net".encode("utf-8"), 850, True),
+        (1299, b"ffm-b5-link.telia.net", 920, True),
+        (174, b"be2040.ccr41.atlas.cogentco.com", 1120, True),
+        (2914, b"ae-12.r24.de.bb.gin.ntt.net", 980, False),
+    ]
+    out = bytearray()
+    out += _pb_varint((1 << 3) | 0) + _pb_varint(64512 + idx)
+    out += _pb_ld(2, f"edge-rtr-{c_low}01.core.backbone.net".encode("utf-8"))
+    out += _pb_varint((3 << 3) | 0) + _pb_varint(1)
+    out += _pb_varint((4 << 3) | 0) + _pb_varint(1849203 + idx * 1000)
+    out += _pb_varint((5 << 3) | 0) + _pb_varint(_pb_zigzag32(-62 - idx))
+    out += _pb_varint((6 << 3) | 1) + struct.pack("<d", 0.42875)
+    for t in (b"tier1", b"ebgp", region.encode("utf-8"), f"ixp-{c_low}".encode("utf-8")):
+        out += _pb_ld(7, t)
+    packed = b"".join(
+        _pb_varint(p)
+        for p in (167772160, 172032000, 3232235520, 2886729728, 134744072, 134743040)
+    )
+    out += _pb_ld(8, packed)
+    out += _pb_ld(9, loc)
+    for asn, rtr, lat_us, est in nbrs:
+        nb = (
+            _pb_varint((1 << 3) | 0) + _pb_varint(asn)
+            + _pb_ld(2, rtr)
+            + _pb_varint((3 << 3) | 0) + _pb_varint(lat_us)
+        )
+        if est:
+            nb += _pb_varint((4 << 3) | 0) + _pb_varint(1)
+        out += _pb_ld(10, nb)
+    out += _pb_varint((11 << 3) | 0) + _pb_varint(9876543210 + idx)
+    return bytes(out)
 
 def run_sql(*statements):
     cmd = [psql, "-h", "localhost", "-p", port, "-d", db, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-tA"]
@@ -185,8 +282,50 @@ def measure_query(sql, parallel=False):
         "samples_ms": [round(t, 2) for t in times],
     }
 
+pgproto_enabled = False
+if has_pgproto and shutil.which("protoc"):
+    cities = [
+        (0, "FRA", "eu-central-1", "FRA-Equinix-FR5", 50.1109, 8.6821),
+        (1, "IAD", "us-east-1", "IAD-Equinix-DC11", 38.9531, -77.4565),
+        (2, "SJC", "us-west-1", "SJC-CoreSite-SV5", 37.3639, -121.9289),
+        (3, "NRT", "ap-northeast-1", "NRT-Equinix-TY2", 35.7720, 140.3929),
+        (4, "SIN", "ap-southeast-1", "SIN-Equinix-SG3", 1.3644, 103.9915),
+        (5, "AMS", "eu-west-1", "AMS-NIKHEF-AM7", 52.3105, 4.7683),
+        (6, "LHR", "eu-west-2", "LHR-Telehouse-THN", 51.4700, -0.4543),
+        (7, "SYD", "ap-southeast-2", "SYD-Equinix-SY4", -33.9399, 151.1753),
+        (8, "GRU", "sa-east-1", "GRU-Equinix-SP4", -23.4356, -46.4731),
+        (9, "ORD", "us-central-1", "ORD-Equinix-CH4", 41.9742, -87.9073),
+    ]
+    with tempfile.TemporaryDirectory(prefix="pgproto_fds_") as td:
+        proto_file = Path(td) / "peer_update.proto"
+        fds_file = Path(td) / "peer_update.fds"
+        proto_file.write_text(PEER_PROTO, encoding="utf-8")
+        subprocess.run(
+            ["protoc", f"-I{td}", f"--descriptor_set_out={fds_file}", str(proto_file)],
+            check=True,
+        )
+        fds_hex = fds_file.read_bytes().hex()
+
+    values_sql = ", ".join(
+        f"({idx}, '\\x{encode_peer_protobuf(idx, city, region, dc, lat, lon).hex()}'::protobuf)"
+        for idx, city, region, dc, lat, lon in cities
+    )
+    run_sql(
+        "CREATE EXTENSION pgproto;",
+        f"INSERT INTO pb_schemas (name, data) VALUES ('peer_update.proto', decode('{fds_hex}', 'hex'));",
+        f"CREATE UNLOGGED TABLE pb_templates (idx int NOT NULL, payload protobuf NOT NULL);",
+        f"INSERT INTO pb_templates VALUES {values_sql};",
+        "CREATE TABLE bench_pgproto (id int NOT NULL, payload protobuf NOT NULL);",
+        f"INSERT INTO bench_pgproto SELECT g, t.payload FROM generate_series(1, {rows}) AS g JOIN pb_templates t ON t.idx = (g % 10);",
+        "VACUUM ANALYZE bench_pgproto;",
+    )
+    pgproto_enabled = True
+
 sizes = {}
-for tbl in ("bench_omnibuf", "bench_omnibuf_f0", "bench_jsonb"):
+tables = ["bench_omnibuf", "bench_omnibuf_f0", "bench_jsonb"]
+if pgproto_enabled:
+    tables.append("bench_pgproto")
+for tbl in tables:
     total = int(run_sql(f"SELECT pg_total_relation_size('{tbl}');"))
     heap = int(run_sql(f"SELECT pg_relation_size('{tbl}');"))
     avg_datum = float(run_sql(f"SELECT round(avg(pg_column_size(payload)), 2) FROM {tbl};"))
@@ -201,34 +340,109 @@ c_ob = int(run_sql("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3')
 c_f0_named = int(run_sql("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA';"))
 c_jb = int(run_sql("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA';"))
 assert c_ob == c_f0_named == c_jb == rows // 10, f"Mismatch: {c_ob}, {c_f0_named}, {c_jb}"
+if pgproto_enabled:
+    c_pb = int(run_sql("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA';"))
+    assert c_pb == rows // 10, f"pgproto count mismatch: {c_pb}"
 
-# Sequential scan (single-worker for deterministic apples-to-apples CPU + I/O comparison)
+# Sequential scan (single-worker)
 q_ob_seq = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=False)
 q_f0_named_seq = measure_query("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA'", parallel=False)
 q_jb_seq = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=False)
+q_pb_seq = measure_query("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA'", parallel=False) if pgproto_enabled else None
 
-# Parallel sequential scan (validating PARALLEL SAFE execution)
+# Parallel sequential scan
 q_ob_par = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=True)
 q_f0_par = measure_query("SELECT count(*) FROM bench_omnibuf_f0 WHERE (payload ->> 'location.city') = 'FRA'", parallel=True)
 q_jb_par = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=True)
+q_pb_par = measure_query("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA'", parallel=True) if pgproto_enabled else None
 
 # GROUP BY city (single-worker & parallel)
 g_ob_seq = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=False)
 g_f0_seq = measure_query("SELECT (payload ->> 'location.city') AS city, count(*) FROM bench_omnibuf_f0 GROUP BY 1 ORDER BY 1", parallel=False)
 g_jb_seq = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=False)
+g_pb_seq = measure_query("SELECT (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) AS city, count(*) FROM bench_pgproto GROUP BY 1 ORDER BY 1", parallel=False) if pgproto_enabled else None
 
 g_ob_par = measure_query("SELECT (payload ->> '9.3') AS city, count(*) FROM bench_omnibuf GROUP BY 1 ORDER BY 1", parallel=True)
 g_jb_par = measure_query("SELECT (payload -> 'location' ->> 'city') AS city, count(*) FROM bench_jsonb GROUP BY 1 ORDER BY 1", parallel=True)
+g_pb_par = measure_query("SELECT (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) AS city, count(*) FROM bench_pgproto GROUP BY 1 ORDER BY 1", parallel=True) if pgproto_enabled else None
 
 # Expression index creation & indexed query comparison
 run_sql("CREATE INDEX idx_bench_omnibuf_city ON bench_omnibuf ((payload ->> '9.3')); ANALYZE bench_omnibuf;")
 run_sql("CREATE INDEX idx_bench_jsonb_city ON bench_jsonb ((payload -> 'location' ->> 'city')); ANALYZE bench_jsonb;")
+if pgproto_enabled:
+    run_sql("CREATE INDEX idx_bench_pgproto_city ON bench_pgproto ((payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[])); ANALYZE bench_pgproto;")
 
 q_ob_idx = measure_query("SELECT count(*) FROM bench_omnibuf WHERE (payload ->> '9.3') = 'FRA'", parallel=False)
 q_jb_idx = measure_query("SELECT count(*) FROM bench_jsonb WHERE (payload -> 'location' ->> 'city') = 'FRA'", parallel=False)
+q_pb_idx = measure_query("SELECT count(*) FROM bench_pgproto WHERE (payload #>> '{omnibuf.bench.PeerUpdate,location,city}'::text[]) = 'FRA'", parallel=False) if pgproto_enabled else None
 
 idx_size_ob = int(run_sql("SELECT pg_relation_size('idx_bench_omnibuf_city');"))
 idx_size_jb = int(run_sql("SELECT pg_relation_size('idx_bench_jsonb_city');"))
+idx_size_pb = int(run_sql("SELECT pg_relation_size('idx_bench_pgproto_city');")) if pgproto_enabled else None
+
+storage_out = {
+    "omnibuf_compact": sizes["bench_omnibuf"],
+    "omnibuf_field0": sizes["bench_omnibuf_f0"],
+    "jsonb": sizes["bench_jsonb"],
+    "savings_vs_jsonb": {
+        "omnibuf_compact_relation_ratio": round(
+            sizes["bench_omnibuf"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
+        ),
+        "omnibuf_compact_payload_ratio": round(
+            sizes["bench_omnibuf"]["avg_payload_bytes"] / sizes["bench_jsonb"]["avg_payload_bytes"], 3
+        ),
+        "omnibuf_field0_relation_ratio": round(
+            sizes["bench_omnibuf_f0"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
+        ),
+    },
+    "expression_index_bytes": {
+        "omnibuf": idx_size_ob,
+        "jsonb": idx_size_jb,
+    },
+}
+if pgproto_enabled:
+    storage_out["pgproto"] = sizes["bench_pgproto"]
+    storage_out["expression_index_bytes"]["pgproto"] = idx_size_pb
+
+queries_out = {
+    "seq_scan_single_worker": {
+        "omnibuf_compact_numeric_path": q_ob_seq,
+        "omnibuf_field0_named_path": q_f0_named_seq,
+        "jsonb_nested_extract": q_jb_seq,
+        "omnibuf_compact_speedup_vs_jsonb": round(q_jb_seq["median_ms"] / q_ob_seq["median_ms"], 2),
+    },
+    "seq_scan_parallel": {
+        "omnibuf_compact_numeric_path": q_ob_par,
+        "omnibuf_field0_named_path": q_f0_par,
+        "jsonb_nested_extract": q_jb_par,
+        "omnibuf_compact_speedup_vs_jsonb": round(q_jb_par["median_ms"] / q_ob_par["median_ms"], 2),
+    },
+    "group_by_single_worker": {
+        "omnibuf_compact_numeric_path": g_ob_seq,
+        "omnibuf_field0_named_path": g_f0_seq,
+        "jsonb_nested_extract": g_jb_seq,
+        "omnibuf_compact_speedup_vs_jsonb": round(g_jb_seq["median_ms"] / g_ob_seq["median_ms"], 2),
+    },
+    "group_by_parallel": {
+        "omnibuf_compact_numeric_path": g_ob_par,
+        "jsonb_nested_extract": g_jb_par,
+        "omnibuf_compact_speedup_vs_jsonb": round(g_jb_par["median_ms"] / g_ob_par["median_ms"], 2),
+    },
+    "expression_index_scan": {
+        "omnibuf_compact": q_ob_idx,
+        "jsonb": q_jb_idx,
+    },
+}
+if pgproto_enabled:
+    queries_out["seq_scan_single_worker"]["pgproto_protobuf"] = q_pb_seq
+    queries_out["seq_scan_single_worker"]["omnibuf_compact_speedup_vs_pgproto"] = round(q_pb_seq["median_ms"] / q_ob_seq["median_ms"], 2)
+    queries_out["seq_scan_parallel"]["pgproto_protobuf"] = q_pb_par
+    queries_out["seq_scan_parallel"]["omnibuf_compact_speedup_vs_pgproto"] = round(q_pb_par["median_ms"] / q_ob_par["median_ms"], 2)
+    queries_out["group_by_single_worker"]["pgproto_protobuf"] = g_pb_seq
+    queries_out["group_by_single_worker"]["omnibuf_compact_speedup_vs_pgproto"] = round(g_pb_seq["median_ms"] / g_ob_seq["median_ms"], 2)
+    queries_out["group_by_parallel"]["pgproto_protobuf"] = g_pb_par
+    queries_out["group_by_parallel"]["omnibuf_compact_speedup_vs_pgproto"] = round(g_pb_par["median_ms"] / g_ob_par["median_ms"], 2)
+    queries_out["expression_index_scan"]["pgproto_protobuf"] = q_pb_idx
 
 results = {
     "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -239,56 +453,10 @@ results = {
         "rows": rows,
         "matched_rows": c_ob,
         "runs_per_query": runs,
+        "pgproto_included": pgproto_enabled,
     },
-    "storage": {
-        "omnibuf_compact": sizes["bench_omnibuf"],
-        "omnibuf_field0": sizes["bench_omnibuf_f0"],
-        "jsonb": sizes["bench_jsonb"],
-        "savings_vs_jsonb": {
-            "omnibuf_compact_relation_ratio": round(
-                sizes["bench_omnibuf"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
-            ),
-            "omnibuf_compact_payload_ratio": round(
-                sizes["bench_omnibuf"]["avg_payload_bytes"] / sizes["bench_jsonb"]["avg_payload_bytes"], 3
-            ),
-            "omnibuf_field0_relation_ratio": round(
-                sizes["bench_omnibuf_f0"]["total_relation_bytes"] / sizes["bench_jsonb"]["total_relation_bytes"], 3
-            ),
-        },
-        "expression_index_bytes": {
-            "omnibuf": idx_size_ob,
-            "jsonb": idx_size_jb,
-        },
-    },
-    "queries": {
-        "seq_scan_single_worker": {
-            "omnibuf_compact_numeric_path": q_ob_seq,
-            "omnibuf_field0_named_path": q_f0_named_seq,
-            "jsonb_nested_extract": q_jb_seq,
-            "omnibuf_compact_speedup_vs_jsonb": round(q_jb_seq["median_ms"] / q_ob_seq["median_ms"], 2),
-        },
-        "seq_scan_parallel": {
-            "omnibuf_compact_numeric_path": q_ob_par,
-            "omnibuf_field0_named_path": q_f0_par,
-            "jsonb_nested_extract": q_jb_par,
-            "omnibuf_compact_speedup_vs_jsonb": round(q_jb_par["median_ms"] / q_ob_par["median_ms"], 2),
-        },
-        "group_by_single_worker": {
-            "omnibuf_compact_numeric_path": g_ob_seq,
-            "omnibuf_field0_named_path": g_f0_seq,
-            "jsonb_nested_extract": g_jb_seq,
-            "omnibuf_compact_speedup_vs_jsonb": round(g_jb_seq["median_ms"] / g_ob_seq["median_ms"], 2),
-        },
-        "group_by_parallel": {
-            "omnibuf_compact_numeric_path": g_ob_par,
-            "jsonb_nested_extract": g_jb_par,
-            "omnibuf_compact_speedup_vs_jsonb": round(g_jb_par["median_ms"] / g_ob_par["median_ms"], 2),
-        },
-        "expression_index_scan": {
-            "omnibuf_compact": q_ob_idx,
-            "jsonb": q_jb_idx,
-        },
-    },
+    "storage": storage_out,
+    "queries": queries_out,
 }
 
 with open(out_path, "w") as f:
